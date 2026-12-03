@@ -1,0 +1,47 @@
+[
+ {
+  "server": "java",
+  "case": "none",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 1107.2,
+  "heap_per_group": 61.0
+ },
+ {
+  "server": "oxhaven",
+  "case": "none",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 114.2
+ },
+ {
+  "server": "java",
+  "case": "last_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 1494.6,
+  "heap_per_group": 358.3
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 544.0
+ },
+ {
+  "server": "java",
+  "case": "first_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 1554.3,
+  "heap_per_group": 330.3
+ },
+ {
+  "server": "oxhaven",
+  "case": "first_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 378.1
+ }
+]

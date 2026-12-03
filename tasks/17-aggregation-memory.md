@@ -18,7 +18,13 @@ not change: these rewrite how aggregation state is held.
 | --- | --- | --- |
 | 17.1 | First and last of blink and add-only parents write the cells of the row each group shows straight to the result column, once for all columns, instead of keeping each value again as a `Scalar` | done |
 | 17.2 | Result columns: previous values as copied blocks of places instead of a hash map whose capacity outlives the cycle; a batch of values that no place uses is freed once no previous value needs it, instead of waiting for a compaction | done |
-| 17.3 | Per-cycle lists of the aggregation (marks, touched slots) released between cycles instead of kept at the size of the largest cycle, with slots as `u32` and a touched slot's starting row count kept beside it instead of in a list over every slot | in review |
+| 17.3 | Per-cycle lists of the aggregation (marks, touched slots) released between cycles instead of kept at the size of the largest cycle, with slots as `u32` and a touched slot's starting row count kept beside it instead of in a list over every slot | done |
+| 17.4 | The server's memory release thread frees previous values that result columns recorded in a cycle that has ended, with the values only they used, instead of keeping them until the column's next write | done |
+| 17.5 | Per-group lists and the key table's key bytes grow by a quarter instead of doubling; key table buckets packed to 12 bytes and filled to three quarters once too large for the cache | done |
+
+The owner widened the goal on 3 December: Deephaven's level for tens of millions of groups,
+keys of several columns and many string columns. `bench/agg_memory.py` has the `*_wide` cases
+for that shape and publishes in chunks of 1,000,000 rows so that 10,000,000 groups fit.
 
 ## Gate
 

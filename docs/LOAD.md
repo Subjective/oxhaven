@@ -396,3 +396,35 @@ that size between cycles (17.3). What is left per group is the key hash table (a
 a place of 8 bytes and the value for each result column, the copy of the places a cycle's
 writes keep for previous values, the row each group shows (8 bytes for all first or all last
 columns), and the group's row count.
+
+### After 17.4 and 17.5: tens of millions of groups, keys of two columns, many strings
+
+The `*_wide` cases group by two columns (`Root`, a string, and `V`, an int) and keep seven
+values: a long, a double and five strings (a symbol of 1,000, a venue of 10, an account of
+100,000, an order id unique to every row and batch, and a status of 2). With them, two more
+causes showed. A result column kept the previous values of the last cycle, and the batch of
+values only they used, until its next write: a second copy of every result column between
+cycles. The server's memory release thread now frees them about once a second (17.4); Java
+gives them back at the end of each cycle. And at 10,000,000 groups, lists with an item per
+group that double their capacity left up to half unused, and the key hash table (16-byte
+buckets, at most half full) took over 50 bytes per group: lists now grow by a quarter, and
+buckets are 12 bytes and fill to three quarters once the table is too large for the cache, as
+Java's aggregation tables do (17.5). `key-table-cases` timings did not change beyond noise.
+
+Bytes per group, with what the blink table holds by itself taken off. Engine figures are exact
+(`blink-agg-memory`); the server's is the growth of its resident memory; Java's is its heap
+after `System.gc()` (`bench/results/2026-12-03-agg-memory-wide-1m.json`,
+`2026-12-03-agg-memory-10m.json`, `2026-12-03-agg-memory-17.5.json`).
+
+| aggregation | groups | Java heap | Oxhaven engine after 17.3 | after 17.5 | Oxhaven server after 17.5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `last_by` by `K`, all three | 1,000,000 | 141 | 171 | 118 | 146 |
+| `first_by` by `K`, all three | 1,000,000 | 113 | 123 | 118 | 137 |
+| `last_by` by `Root`, `V`, seven values | 1,000,000 | 297 | 373 | 242 | 269 |
+| `first_by` by `Root`, `V`, seven values | 1,000,000 | 269 | 246 | 242 | 278 |
+| `last_by` by `K`, all three | 10,000,000 | 118 | 163 | 110 | 115 |
+| `last_by` by `Root`, `V`, seven values | 10,000,000 | 332 | 310 | 237 | 249 |
+
+Oxhaven holds less than Java's live heap where values are strings, since a string here is its
+bytes and an offset, not an object of its own, and about as much where they are numbers: each
+result column still has a place of 8 bytes per group beside its value.
