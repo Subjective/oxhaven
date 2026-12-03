@@ -598,7 +598,7 @@ fn batch(size: usize) -> RecordBatch {
 #[test]
 fn static_select_of_uploaded_rows_shares_no_column_and_so_gets_new_row_keys() {
     // The last two rows of an uploaded table, through a view that renames its columns.
-    let uploaded: Arc<dyn Table> = uploaded_table(sym_a_b(), &[batch(5)]).unwrap();
+    let uploaded: Arc<dyn Table> = uploaded_table(sym_a_b(), vec![batch(5)]).unwrap();
     assert!(uploaded.is_flat());
     let renamed = view(&uploaded, &["X2 = B", "X3 = Sym"], &Compiler).unwrap();
     let last = tail(&renamed, 2).unwrap();

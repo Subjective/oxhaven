@@ -886,7 +886,7 @@ impl BarrageSession {
             .map_err(protocol)?;
             batches.push(batch);
         }
-        let rows = uploaded_table(definition.clone(), &batches)?;
+        let rows = uploaded_table(definition.clone(), batches)?;
         Ok(snapshot_table(&table.schema, rows.as_ref()))
     }
 

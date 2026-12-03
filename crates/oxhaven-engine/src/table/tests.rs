@@ -924,6 +924,27 @@ fn in_memory_table_holds_its_batches_in_order_at_flat_keys() {
 }
 
 #[test]
+fn many_batches_are_joined_in_order_on_any_number_of_threads() {
+    let batches: Vec<RecordBatch> = (0..9)
+        .map(|part| {
+            let syms: Vec<String> = (0..5).map(|row| format!("{part}.{row}")).collect();
+            let qtys: Vec<i64> = (0..5).map(|row| part * 5 + row).collect();
+            sym_qty_batch(syms.iter().map(String::as_str), qtys)
+        })
+        .collect();
+    for threads in [1, 2, 4] {
+        let table = oxhaven_column::parallel::with_threads(threads, || {
+            uploaded_table(sym_qty(), batches.clone()).unwrap()
+        });
+        let syms: Vec<Option<String>> = (0..9)
+            .flat_map(|part| (0..5).map(move |row| Some(format!("{part}.{row}"))))
+            .collect();
+        assert_eq!(strings_of(&*table, 0), syms);
+        assert_eq!(longs_of(&*table, 1), (0..45).map(Some).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn in_memory_table_keeps_nulls_and_accepts_no_batches() {
     let with_null = in_memory_table(
         sym_qty(),
