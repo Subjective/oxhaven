@@ -363,3 +363,82 @@ fn a_partitioning_column_stays_one_where_java_keeps_the_definition() {
     let merged = merge(&[table.clone(), table.clone()]).unwrap();
     assert_eq!(partitioning(&merged), [false, false]);
 }
+
+/// A location that reads blocks of rows: it remembers the rows each `read_rows` asked for.
+struct Blocks {
+    inner: Arc<Counted>,
+    asked: Mutex<Vec<RowSet>>,
+}
+
+impl TableLocation for Blocks {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read(&self, column: usize, rows: Range<u64>) -> Result<ArrayRef, TableFailure> {
+        self.inner.read(column, rows)
+    }
+
+    fn read_rows(
+        &self,
+        column: usize,
+        rows: &RowSet,
+        pieces: &mut Vec<ArrayRef>,
+    ) -> Result<(), TableFailure> {
+        self.asked.lock().unwrap().push(rows.clone());
+        let first = rows.first_row_key().unwrap() as u64;
+        let last = rows.last_row_key().unwrap() as u64;
+        let block = self.inner.read(column, first..last + 1)?;
+        let positions = rows.iter().map(|row| row as u64 - first);
+        let positions = arrow::array::UInt64Array::from_iter_values(positions);
+        pieces.push(arrow::compute::take(block.as_ref(), &positions, None).unwrap());
+        Ok(())
+    }
+}
+
+#[test]
+fn the_rows_of_a_region_are_read_together_counted_from_its_first_row() {
+    let blocks: Vec<Arc<Blocks>> = [100, 200, 300]
+        .into_iter()
+        .map(|base| {
+            Arc::new(Blocks {
+                inner: Counted::new("b", base, 10),
+                asked: Mutex::new(Vec::new()),
+            })
+        })
+        .collect();
+    let locations = blocks.iter().map(|b| b.clone() as Arc<dyn TableLocation>);
+    let table = stored_table(definition(), locations.collect()).unwrap();
+    let rows = RowSet::from_ranges([
+        RowRange::new(1, 2),
+        RowRange::new(5, 5),
+        RowRange::new(2 * REGION + 3, 2 * REGION + 3),
+        RowRange::new(2 * REGION + 7, 2 * REGION + 9),
+    ]);
+    let values = table.column(0).chunk(&rows).unwrap();
+    assert_eq!(
+        longs(&values),
+        [101, 102, 105, 303, 307, 308, 309].map(Some)
+    );
+    let asked = |b: &Blocks| b.asked.lock().unwrap().clone();
+    let expected = RowSet::from_ranges([RowRange::new(1, 2), RowRange::new(5, 5)]);
+    assert_eq!(asked(&blocks[0]), [expected]);
+    assert!(
+        asked(&blocks[1]).is_empty(),
+        "a region without rows is not read"
+    );
+    let expected = RowSet::from_ranges([RowRange::new(3, 3), RowRange::new(7, 9)]);
+    assert_eq!(asked(&blocks[2]), [expected]);
+
+    // keys in any order, repeated and null, are read through the same blocks
+    let keys = [2 * REGION + 9, 1, NULL_ROW_KEY, 2 * REGION + 9, 5];
+    let values = table.column(0).chunk_by_keys(&keys, false).unwrap();
+    assert_eq!(
+        longs(&values),
+        [Some(309), Some(101), None, Some(309), Some(105)]
+    );
+}

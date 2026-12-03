@@ -32,6 +32,11 @@ written as an 83 MB CSV file and a Parquet file by pyarrow.
 | `read_csv` | `deephaven.read_csv` of the CSV file |
 | `read_parquet` | `deephaven.parquet.read` of the Parquet file (both servers read it lazily) |
 | `read_parquet_select` | the same followed by `.select()`, which reads every value |
+| `read_parquet_head` | `.head(10).select()` of a file of 24 columns (8 long, 8 double, 4 int, 4 string) in 4 row groups of 500,000 rows (since 16.6) |
+| `read_parquet_where_select` | `.where("A > 50000").select()` of the Parquet file, which keeps about half the rows (since 16.6) |
+| `read_parquet_select_drop` | `t = parquet.read(...)`, then `t2 = t.select()` and `del t2`: what reading leaves behind (since 16.6) |
+| `read_parquet_dir` | `deephaven.parquet.read` of a directory of the same rows in 200 files (since 16.6) |
+| `read_parquet_dir_select` | the same followed by `.select()` (since 16.6) |
 
 Java's memory figures include whatever of its heap the JVM has touched, garbage not yet
 collected among it, so for Java **after** is an upper bound of what the table needs. Java idles
@@ -203,3 +208,41 @@ alike (same options, viewport and columns) instead of once for each; the schemas
 tables and the preview columns are found in a map instead of a list scanned on every call;
 the Flight and browser services share one Barrage, so a table has one producer whichever way
 its subscribers came; and an upload whose session ended stops reading, as Java closes the call.
+
+## After 16.6: Parquet reads
+
+`bench/results/2026-12-03-load-16.6.json` (three runs of each case), against
+`2026-12-03-load-16.6-before.json` measured on the code before it, with another build running
+on the machine, so times under 0.2 s vary by a few hundredths. The medians:
+
+| case | seconds before | seconds after | before / peak / after MB, before | before / peak / after MB, after |
+| --- | ---: | ---: | --- | --- |
+| `read_parquet` | 0.00 | 0.00 | 55 / 58 / 58 | 55 / 61 / 61 |
+| `read_parquet_select` | 0.12 | 0.14 | 55 / 248 / 159 | 54 / 258 / 161 |
+| `read_parquet_head` | 0.13 | 0.03 | 55 / 190 / 179 | 56 / 90 / 82 |
+| `read_parquet_where_select` | 6.66 | 3.69 | 55 / 339 / 117 | 56 / 270 / 129 |
+| `read_parquet_select_drop` | 0.12 | 0.12 | 55 / 248 / 162 | 55 / 258 / 162 |
+| `read_parquet_dir` | 0.01 | 0.01 | 55 / 61 / 61 | 56 / 67 / 64 |
+| `read_parquet_dir_select` | 0.14 | 0.14 | 55 / 232 / 152 | 56 / 239 / 157 |
+
+What changed:
+
+- A read of a few rows of a row group that has not been decoded decodes only those rows,
+  skipping the pages before them, and keeps nothing. `head(10).select()` decoded the first
+  row group of all 24 columns and kept them, 120 MB; now it decodes ten rows of each.
+- A column read at the rows a filter left read each range of rows on its own and joined
+  the pieces one by one: about a million pieces for half of 2,000,000 rows. Now each row
+  group is read once and its rows picked from it, and the pieces are joined once. Reading
+  all six columns at those rows takes about 0.1 s in all; the rest of the 3.7 s is
+  `select` writing a table whose rows are not consecutive, which is task 16.7's.
+- Decoded row groups were kept for as long as the table lived. They are now kept in one
+  cache for the whole server of at most 512 MiB, least recently used out first, and a table
+  that is dropped takes its row groups out of it (`docs/STORAGE.md`, decision 1). The file
+  here decodes to about 70 MB, under the budget, so `read_parquet_select_drop` still ends
+  at 162 MB: the table `t` keeps what it decoded, as Java's soft references do until its
+  heap runs short.
+- The row groups one read needs are decoded on several threads from the file opened once
+  for that read; the files of a directory are opened on several threads, and the last
+  file's footer, read to find the columns, is not read a second time. Strings are checked
+  for UTF-8 with SIMD instructions. On these files none of this shows in the times: one
+  file has 2 row groups, and the 200 files of the directory open in 5 ms either way.

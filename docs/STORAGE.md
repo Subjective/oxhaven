@@ -9,8 +9,25 @@ How Oxhaven makes a table from data that lives outside the engine, and how
 
 1. **A stored table is read on demand, a column of a row group at a time.** Opening a file
    reads its footer only. A column's values are decoded the first time a row of that row
-   group is read, into one Arrow array, which is kept for as long as the table lives.
-   Nothing is loaded for a column that no operation reads.
+   group is read, into one Arrow array. Nothing is loaded for a column that no operation
+   reads. Task 16.6 changed what is kept, and how a few rows are read:
+   - The decoded arrays of every table of the process are kept in one cache of at most
+     512 MiB (`oxhaven-parquet`, `cache.rs`), least recently used out first; a location
+     holds a weak reference only, so an array the cache has let go of is decoded again
+     when it is read again, and a table that is dropped takes its arrays out of the cache.
+     Java keeps decoded pages behind soft references, which its garbage collector clears
+     when the heap runs short; its only setting is a number of pages for each column
+     (`ParquetColumnLocation.maxPageCacheSize`), which has no equivalent here, so the
+     budget is a constant. Before 16.6 the arrays were kept for as long as the table
+     lived, so `read(...).select()` held every value twice.
+   - A read of at most an eighth of a row group that is not decoded decodes those rows
+     alone, skipping the pages before them, and keeps nothing: `head(10)` of a large file
+     decodes ten rows of each column, not its first row groups. Only columns whose values
+     cannot fail to convert are read this way (not decimals, times of day, dates and
+     times, unsigned longs read as `long`, timestamps that are not in nanoseconds, or
+     lists), so that leaving rows out cannot leave out an error.
+   - The row groups of one read that are not decoded yet are decoded on several threads,
+     from the file opened once for that read.
 2. **The engine knows locations, not formats.** `oxhaven-engine::source` has one trait,
    `TableLocation`: a fixed number of rows and a way to read a range of one column as an
    Arrow array. `stored_table` makes a static table from a definition and a list of
@@ -74,6 +91,11 @@ pub trait TableLocation: Send + Sync {
     /// The values of rows `rows` of the column at `column` of the table's definition, as
     /// an array of that column type's Arrow type, nulls as validity bits.
     fn read(&self, column: usize, rows: Range<u64>) -> Result<ArrayRef, TableFailure>;
+    /// The values of the rows `rows` of the column, in pieces whose concatenation is the
+    /// answer. The provided implementation calls `read` for each range; a location that
+    /// decodes blocks of rows reads each block once.
+    fn read_rows(&self, column: usize, rows: &RowSet, pieces: &mut Vec<ArrayRef>)
+        -> Result<(), TableFailure>;
 }
 
 pub fn stored_table(
@@ -87,6 +109,9 @@ pub fn stored_table(
   `select` copies them and `update` does not reuse them.
 - A read that fails is a `TableFailure` from `ColumnSource::chunk`, which fails the
   operation that asked, as the contract says.
+- A chunk asks each region once for all the rows it wants of it (`read_rows`) and
+  concatenates the pieces once, so the rows a filter leaves are not read one range at a
+  time.
 - A location with no rows gets no region, as in Java
   (`RegionedColumnSourceManager#refresh`).
 - The table has the attribute `AddOnly`, as Java's has. Java gives one without rows
@@ -150,7 +175,8 @@ codec, and a `StringSet`.
 
 | Crate | Licence | Why |
 | --- | --- | --- |
-| `parquet` 60.1, features `arrow`, `lz4`, `flate2`, `flate2-rust_backend`, `snap`, `zstd` | Apache-2.0 | The reader |
+| `parquet` 60.1, features `arrow`, `lz4`, `flate2`, `flate2-rust_backend`, `simdutf8`, `snap`, `zstd` | Apache-2.0 | The reader |
+| `simdutf8` | MIT or Apache-2.0 | Checks that strings are UTF-8 with SIMD instructions (since task 16.6; `arrow-json` already brought it) |
 | `lz4_flex` | MIT | `LZ4` and `LZ4_RAW` pages |
 | `flate2`, `crc32fast` | MIT or Apache-2.0 | `GZIP` pages |
 | `miniz_oxide`, `adler2`, `simd-adler32` | MIT or Zlib or Apache-2.0; 0BSD or MIT or Apache-2.0; MIT | The inflate behind `flate2` (its `rust_backend`; the `zlib-rs` backend that `parquet` takes by default is under the Zlib licence only) |
