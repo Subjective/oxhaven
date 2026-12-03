@@ -367,6 +367,7 @@ so the properties are translated (`src/config.rs`):
 | `max.poll.records` | the most records one poll returns (500); checked as Java checks it |
 | `default.api.timeout.ms` | how long finding the partitions and the offsets may take (60 seconds); an unreachable broker fails the call after it, as in Java |
 | `isolation.level`, `allow.auto.create.topics`, `check.crcs`, `request.timeout.ms` left out | set to Java's defaults (`read_uncommitted`, `true`, `true`, 30 seconds), which are not librdkafka's |
+| (none) | librdkafka's `fetch.queue.backoff.ms` is 10 ms, not its default of 1 s. librdkafka stops fetching a partition while `queued.min.messages` of its records wait to be polled and looks again after that pause; Java's consumer fetches a partition again at the first poll after its records were read, so with 1 s a consumer that kept up waited for a second at a time, and a large topic loaded at half the rate |
 | `security.protocol`, `ssl.*`, `sasl.*` | translated, or refused by name: "TLS and SASL" |
 | `auto.offset.reset=by_duration:...` | refused by name |
 | `key.deserializer`, `value.deserializer`, `deephaven.*` | read by the specs and the table, as before |
