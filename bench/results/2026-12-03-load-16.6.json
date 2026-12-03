@@ -1,0 +1,236 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "oxhaven",
+   "case": "read_parquet",
+   "startup_s": 1.05,
+   "idle_mb": 55,
+   "before_mb": 55,
+   "seconds": 0.003,
+   "peak_mb": 61,
+   "after_mb": 61,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet",
+   "startup_s": 1.13,
+   "idle_mb": 55,
+   "before_mb": 55,
+   "seconds": 0.002,
+   "peak_mb": 61,
+   "after_mb": 61,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet",
+   "startup_s": 0.83,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 0.002,
+   "peak_mb": 61,
+   "after_mb": 61,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select",
+   "startup_s": 1.24,
+   "idle_mb": 54,
+   "before_mb": 57,
+   "seconds": 0.155,
+   "peak_mb": 260,
+   "after_mb": 158,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select",
+   "startup_s": 1.24,
+   "idle_mb": 54,
+   "before_mb": 57,
+   "seconds": 0.084,
+   "peak_mb": 256,
+   "after_mb": 161,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select",
+   "startup_s": 1.13,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 0.138,
+   "peak_mb": 258,
+   "after_mb": 164,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_head",
+   "startup_s": 1.24,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.035,
+   "peak_mb": 90,
+   "after_mb": 82,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_head",
+   "startup_s": 0.95,
+   "idle_mb": 55,
+   "before_mb": 55,
+   "seconds": 0.028,
+   "peak_mb": 90,
+   "after_mb": 82,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_head",
+   "startup_s": 1.23,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 0.034,
+   "peak_mb": 90,
+   "after_mb": 83,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_where_select",
+   "startup_s": 0.93,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 3.687,
+   "peak_mb": 275,
+   "after_mb": 134,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_where_select",
+   "startup_s": 1.23,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 3.638,
+   "peak_mb": 254,
+   "after_mb": 129,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_where_select",
+   "startup_s": 1.13,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 3.919,
+   "peak_mb": 270,
+   "after_mb": 127,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select_drop",
+   "startup_s": 1.25,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.125,
+   "peak_mb": 258,
+   "after_mb": 162,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select_drop",
+   "startup_s": 1.24,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 0.11,
+   "peak_mb": 246,
+   "after_mb": 162,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select_drop",
+   "startup_s": 1.13,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 0.127,
+   "peak_mb": 263,
+   "after_mb": 163,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir",
+   "startup_s": 1.03,
+   "idle_mb": 55,
+   "before_mb": 57,
+   "seconds": 0.007,
+   "peak_mb": 67,
+   "after_mb": 66,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir",
+   "startup_s": 1.04,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.007,
+   "peak_mb": 65,
+   "after_mb": 64,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir",
+   "startup_s": 0.93,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 0.008,
+   "peak_mb": 67,
+   "after_mb": 64,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir_select",
+   "startup_s": 1.04,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 0.134,
+   "peak_mb": 239,
+   "after_mb": 157,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir_select",
+   "startup_s": 1.13,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.165,
+   "peak_mb": 239,
+   "after_mb": 157,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_dir_select",
+   "startup_s": 1.03,
+   "idle_mb": 56,
+   "before_mb": 57,
+   "seconds": 0.141,
+   "peak_mb": 237,
+   "after_mb": 157,
+   "rep": 2
+  }
+ ]
+}

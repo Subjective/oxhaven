@@ -201,6 +201,8 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
 
 
 def write_data(rows: int, data_dir: str) -> None:
+    import numpy as np
+    import pyarrow as pa
     import pyarrow.csv as pcsv
     import pyarrow.parquet as pq
 
