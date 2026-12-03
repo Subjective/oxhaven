@@ -15,10 +15,10 @@
 mod tests;
 
 use crate::table::{reads_through, QueryTable, RootSource, TableSpec};
-use arrow::array::{new_empty_array, Array, ArrayRef};
-use arrow::compute::concat;
+use arrow::array::{new_empty_array, Array, ArrayRef, UInt64Array};
+use arrow::compute::{concat, take};
 use oxhaven_contracts::graph::{UpdateGraph, UpdateSource};
-use oxhaven_contracts::rowset::{RowKey, RowRange, RowSet};
+use oxhaven_contracts::rowset::{RowKey, RowRange, RowSet, NULL_ROW_KEY};
 use oxhaven_contracts::schema::{ColumnType, TableDefinition};
 use oxhaven_contracts::table::{ColumnSource, Table, TableAttributes, TableFailure};
 use oxhaven_contracts::update::TableUpdate;
@@ -58,6 +58,26 @@ pub trait TableLocation: Send + Sync {
     ///
     /// An error fails the operation that asked.
     fn read(&self, column: usize, rows: Range<u64>) -> Result<ArrayRef, TableFailure>;
+
+    /// The values of the rows `rows`, keys in `0..size()`, of the column at `column`, in
+    /// pieces pushed onto `pieces` in the order of the rows: the arrays whose concatenation
+    /// is the column's values at `rows`. A location that reads a block of rows at once
+    /// overrides this to read each block once however many ranges of `rows` lie in it, and
+    /// to answer slices of what it holds where it can.
+    ///
+    /// The provided implementation reads each range of `rows`.
+    fn read_rows(
+        &self,
+        column: usize,
+        rows: &RowSet,
+        pieces: &mut Vec<ArrayRef>,
+    ) -> Result<(), TableFailure> {
+        for range in rows.ranges() {
+            let rows = range.first() as u64..range.last() as u64 + 1;
+            pieces.push(self.read(column, rows)?);
+        }
+        Ok(())
+    }
 }
 
 /// Where the locations of a table that grows come from.
@@ -234,36 +254,57 @@ struct RegionedSource {
 }
 
 impl RegionedSource {
-    /// The values of the row keys `first..=last`, which lie in one region.
-    fn read(&self, first: RowKey, last: RowKey) -> Result<ArrayRef, TableFailure> {
-        let region = (first >> ROW_BITS) as usize;
+    /// Reads the rows `rows`, row keys of region `region` and not empty, onto `pieces`.
+    fn read_region(
+        &self,
+        region: usize,
+        rows: &RowSet,
+        pieces: &mut Vec<ArrayRef>,
+    ) -> Result<(), TableFailure> {
+        let (Some(first), Some(last)) = (rows.first_row_key(), rows.last_row_key()) else {
+            return Ok(());
+        };
         let location = self
             .regions
             .get(region)
             .ok_or_else(|| failure(format!("row key {first} is in no location of the table")))?;
         let location = location.as_ref();
-        let offset = (first - first_row_key(region)) as u64;
-        let rows = offset..offset + (last - first) as u64 + 1;
-        if rows.end > location.size() {
+        let base = first_row_key(region);
+        if (last - base) as u64 >= location.size() {
             return Err(failure(format!(
                 "row key {last} is outside {}, which has {} rows",
                 location.name(),
                 location.size()
             )));
         }
-        let size = (rows.end - rows.start) as usize;
-        let values = location.read(self.column, rows)?;
+        let start = pieces.len();
+        match rows.as_single_range() {
+            Some(range) => {
+                let offsets = (range.first() - base) as u64..(range.last() - base) as u64 + 1;
+                pieces.push(location.read(self.column, offsets)?);
+            }
+            None if base == 0 => location.read_rows(self.column, rows, pieces)?,
+            None => {
+                let offsets = rows
+                    .shift(-base)
+                    .map_err(|error| failure(error.to_string()))?;
+                location.read_rows(self.column, &offsets, pieces)?;
+            }
+        }
+        let read = &pieces[start..];
         let expected = self.column_type.arrow_type();
-        if values.data_type() != &expected || values.len() != size {
+        let size = rows.size() as usize;
+        let length: usize = read.iter().map(|piece| piece.len()).sum();
+        let wrong = read.iter().find(|piece| piece.data_type() != &expected);
+        if wrong.is_some() || length != size {
+            let answered = wrong.unwrap_or(&read[0]).data_type();
             return Err(failure(format!(
-                "{} answered {} values of Arrow type {} for {size} rows of a column of type {:?}",
+                "{} answered {length} values of Arrow type {answered} for {size} rows of a column of type {:?}",
                 location.name(),
-                values.len(),
-                values.data_type(),
                 self.column_type
             )));
         }
-        Ok(values)
+        Ok(())
     }
 }
 
@@ -272,26 +313,35 @@ impl ColumnSource for RegionedSource {
         &self.column_type
     }
 
+    /// Reads the rows of each region at once, so that a location sees all the rows asked of
+    /// it together, and concatenates the pieces once.
     fn chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
+        let (Some(first), Some(last)) = (rows.first_row_key(), rows.last_row_key()) else {
+            return Ok(new_empty_array(&self.column_type.arrow_type()));
+        };
+        if first < 0 {
+            return Err(failure(format!(
+                "row key {first} is in no location of the table"
+            )));
+        }
         let mut pieces = Vec::new();
-        for range in rows.ranges() {
-            if range.first() < 0 {
-                return Err(failure(format!(
-                    "row key {} is in no location of the table",
-                    range.first()
-                )));
+        let mut next = Some(first);
+        while let Some(key) = next {
+            let region = (key >> ROW_BITS) as usize;
+            let region_first = first_row_key(region);
+            let region_last = region_first | (MAX_LOCATION_ROWS as RowKey - 1);
+            if key == first && last <= region_last {
+                self.read_region(region, rows, &mut pieces)?;
+                break;
             }
-            // a range of row keys ends where its region does
-            let mut first = range.first();
-            loop {
-                let region_last = first | (MAX_LOCATION_ROWS as RowKey - 1);
-                let last = range.last().min(region_last);
-                pieces.push(self.read(first, last)?);
-                if last == range.last() {
-                    break;
-                }
-                first = last + 1;
-            }
+            let in_region = rows.sub_set_by_key_range(region_first, region_last);
+            self.read_region(region, &in_region, &mut pieces)?;
+            next = if last <= region_last {
+                None
+            } else {
+                let after = rows.find_or_insertion(region_last + 1);
+                rows.get(after.unwrap_or_else(|position| position))
+            };
         }
         match pieces.as_slice() {
             [] => Ok(new_empty_array(&self.column_type.arrow_type())),
@@ -305,5 +355,34 @@ impl ColumnSource for RegionedSource {
 
     fn prev_chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
         self.chunk(rows)
+    }
+
+    /// The distinct keys read once in key order, by [`Self::chunk`], and each key's value
+    /// taken from them; a key's place among them comes from sorting the keys with their
+    /// positions, not from a search for each key.
+    fn chunk_by_keys(&self, keys: &[RowKey], use_prev: bool) -> Result<ArrayRef, TableFailure> {
+        let mut sorted: Vec<(RowKey, usize)> = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, key)| **key != NULL_ROW_KEY)
+            .map(|(position, key)| (*key, position))
+            .collect();
+        sorted.sort_unstable();
+        let mut distinct: Vec<RowKey> = Vec::with_capacity(sorted.len());
+        let mut places: Vec<Option<u64>> = vec![None; keys.len()];
+        for (key, position) in sorted {
+            if distinct.last() != Some(&key) {
+                distinct.push(key);
+            }
+            places[position] = Some(distinct.len() as u64 - 1);
+        }
+        let distinct = RowSet::from_keys(distinct);
+        let values = if use_prev {
+            self.prev_chunk(&distinct)?
+        } else {
+            self.chunk(&distinct)?
+        };
+        let places = UInt64Array::from(places);
+        take(values.as_ref(), &places, None).map_err(|error| failure(error.to_string()))
     }
 }
