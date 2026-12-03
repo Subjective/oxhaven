@@ -12,6 +12,7 @@ use oxhaven_contracts::table::Table;
 use oxhaven_engine::table::QueryTable;
 use std::sync::Arc;
 
+mod reads;
 mod write;
 
 fn data(name: &str) -> String {

@@ -9,6 +9,7 @@
 //! files that appear in a directory. `docs/STORAGE.md` has the design, and the list of
 //! what Java reads and this crate refuses for now.
 
+mod cache;
 mod layout;
 mod location;
 mod partition;
@@ -21,7 +22,8 @@ mod tests;
 use arrow::array::{make_comparator, Array, ArrayRef};
 use arrow::compute::SortOptions;
 use layout::{Files, Found};
-use location::ParquetLocation;
+use location::{Loaded, ParquetLocation};
+use oxhaven_column::parallel::map_pieces;
 use oxhaven_contracts::graph::UpdateGraph;
 use oxhaven_contracts::schema::{ColumnDefinition, ColumnType, TableDefinition};
 use oxhaven_contracts::table::{Table, TableFailure};
@@ -226,14 +228,14 @@ pub(crate) fn read_table(
     options.check()?;
     let mut found = layout::find(path, options.layout, options.refreshing)?;
     let layout = found.layout;
-    let (definition, arranged, listed) = match found.metadata.take() {
+    let (definition, arranged, listed, last) = match found.metadata.take() {
         Some(metadata) => {
             let (definition, arranged, listed) = through_metadata(&metadata, found, options)?;
-            (definition, arranged, Some(listed))
+            (definition, arranged, Some(listed), None)
         }
         None => {
-            let (definition, arranged) = by_files(path, found, options)?;
-            (definition, arranged, None)
+            let (definition, arranged, last) = by_files(path, found, options)?;
+            (definition, arranged, None, Some(last))
         }
     };
     if options.refreshing && layout == Layout::SingleFile {
@@ -243,8 +245,21 @@ pub(crate) fn read_table(
     }
     let mut locations: Vec<Arc<dyn TableLocation>> = Vec::with_capacity(arranged.files.len());
     let mut known = HashSet::new();
-    for (index, (file, values)) in arranged.files.iter().enumerate() {
-        let location = arranged.open(file, values, &definition, options)?;
+    // the footers are read on several threads, and the first error in the order of the
+    // files is the one answered
+    let last = Mutex::new(last);
+    let count = arranged.files.len();
+    let opened = map_pieces(count, |index| {
+        let (file, values) = &arranged.files[index];
+        let loaded = if index + 1 == count {
+            last.lock().unwrap_or_else(PoisonError::into_inner).take()
+        } else {
+            None
+        };
+        arranged.open(file, loaded, values, &definition, options)
+    });
+    for (index, ((file, _), location)) in arranged.files.iter().zip(opened).enumerate() {
+        let location = location?;
         let listed = listed.as_ref().map(|listed| listed[index]);
         if let Some(listed) = listed.filter(|listed| *listed != location.row_groups()) {
             // Java reads the row groups the metadata file lists, by what it says of them
@@ -282,7 +297,8 @@ pub(crate) fn read_table(
 }
 
 /// The definition and the files of a table found without a metadata file: the files'
-/// partitions typed by the CSV reader and put first, then the columns of the last file.
+/// partitions typed by the CSV reader and put first, then the columns of the last file,
+/// whose footer comes back to be opened with.
 ///
 /// Behavior: `io.deephaven.parquet.table.ParquetTools#infer`, which reads the columns from
 /// the last location
@@ -290,14 +306,15 @@ fn by_files(
     root: &str,
     found: Files,
     options: &ReadOptions,
-) -> Result<(TableDefinition, Arranged), ReadError> {
+) -> Result<(TableDefinition, Arranged, Loaded), ReadError> {
     let arranged = arrange(root, found.into())?;
     let Some((last, values)) = arranged.files.last() else {
         let text = "Unable to infer schema for a partitioned parquet table when there are no \
                     initial parquet files";
         return Err(ReadError::Invalid(text.to_string()));
     };
-    let file_columns = ParquetLocation::file_columns(last, options)?;
+    let loaded = ParquetLocation::load(last, options)?;
+    let file_columns = ParquetLocation::file_columns(&loaded);
     for ((key, _), value) in arranged.keys.iter().zip(values) {
         if value.is_null(0) {
             return Err(ReadError::Invalid(format!(
@@ -314,7 +331,7 @@ fn by_files(
     let of_files = file_columns.into_iter().filter(|c| !is_key(&c.name));
     let definition = TableDefinition::new(partitioning.chain(of_files).collect())
         .map_err(|duplicate| ReadError::Invalid(duplicate.to_string()))?;
-    Ok((definition, arranged))
+    Ok((definition, arranged, loaded))
 }
 
 /// The definition and the files of a table read through the metadata file `metadata`,
@@ -492,13 +509,14 @@ impl Arranged {
     fn open(
         &self,
         file: &std::path::Path,
+        loaded: Option<Loaded>,
         values: &[ArrayRef],
         definition: &TableDefinition,
         options: &ReadOptions,
     ) -> Result<ParquetLocation, ReadError> {
         let keys = self.keys.iter().map(|(key, _)| key.as_str());
         let partitions: Vec<_> = keys.zip(values.iter().cloned()).collect();
-        ParquetLocation::open(file, definition, options, &partitions)
+        ParquetLocation::open(file, loaded, definition, options, &partitions)
     }
 }
 
@@ -637,7 +655,7 @@ impl LocationProvider for Directory {
             if seen.0.contains(file) {
                 continue;
             }
-            let location = arranged.open(file, values, &self.definition, &self.options)?;
+            let location = arranged.open(file, None, values, &self.definition, &self.options)?;
             locations.push(Arc::new(location));
             seen.0.insert(file.clone());
         }

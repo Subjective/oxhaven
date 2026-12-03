@@ -1468,6 +1468,7 @@ name = "oxhaven-parquet"
 version = "0.0.0"
 dependencies = [
  "arrow",
+ "bytes",
  "oxhaven-column",
  "oxhaven-contracts",
  "oxhaven-csv",
@@ -1586,6 +1587,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "seq-macro",
+ "simdutf8",
  "snap",
  "twox-hash",
  "zstd",

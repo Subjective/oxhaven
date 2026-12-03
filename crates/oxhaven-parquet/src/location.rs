@@ -1,45 +1,59 @@
 //! A Parquet file as a location of a stored table.
 
+use crate::cache;
 use crate::schema::{self, FileColumn};
 use crate::{not_ported, ReadError, ReadOptions, UnsignedLongTarget};
 use arrow::array::{
-    new_null_array, Array, ArrayRef, AsArray, BinaryArray, Int64Array, Int8Array, ListArray,
-    Time64NanosecondArray, UInt32Array,
+    downcast_primitive_array, new_null_array, Array, ArrayRef, ArrowPrimitiveType, AsArray,
+    BinaryArray, BooleanArray, BooleanBufferBuilder, Int64Array, Int8Array, ListArray,
+    PrimitiveArray, StringArray, Time64NanosecondArray, UInt32Array,
 };
-use arrow::buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow::compute::{cast_with_options, concat, take, CastOptions};
+use arrow::buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow::compute::{cast_with_options, concat, filter, take, CastOptions};
 use arrow::datatypes::{
     DataType, Field, Time32MillisecondType, Time64MicrosecondType, Time64NanosecondType, TimeUnit,
     TimestampNanosecondType, UInt64Type,
 };
+use bytes::Bytes;
 use oxhaven_column::java_values::{
     big_decimal_cell, big_decimal_precision, big_decimal_text, big_integer_cell,
     big_integer_cell_unsigned, minimal,
 };
+use oxhaven_column::parallel::map_pieces;
 use oxhaven_column::sentinel::sentinels_to_nulls;
+use oxhaven_contracts::rowset::{RowKey, RowSet};
 use oxhaven_contracts::schema::{ColumnDefinition, ColumnType, TableDefinition};
 use oxhaven_contracts::table::TableFailure;
 use oxhaven_engine::source::TableLocation;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
+    RowSelector,
 };
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{Compression, LogicalType, Type as PhysicalType};
 use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
 use parquet::data_type::DataType as ParquetDataType;
-use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::errors::ParquetError;
+use parquet::file::properties::ReaderProperties;
+use parquet::file::reader::{ChunkReader, Length, RowGroupReader};
+use parquet::file::serialized_reader::SerializedRowGroupReader;
 use std::fs::File;
+use std::io::{BufReader, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// One Parquet file. Opening it reads the footer. The values of a column are decoded a
-/// row group at a time, when a row of the group is first read, and kept.
+/// row group at a time, when a row of the group is first read, and kept while the cache of
+/// decoded values has room for them (`crate::cache`). A read of a few rows of a row group
+/// that is not decoded decodes those rows alone, and keeps nothing.
 ///
 /// Behavior: `io.deephaven.parquet.table.location.ParquetTableLocation` and
-/// `ParquetColumnLocation`. Java keeps the pages it has decoded behind soft references;
-/// this keeps the decoded column of a row group for as long as the table lives.
+/// `ParquetColumnLocation`. Java keeps the pages it has decoded behind soft references.
 pub(crate) struct ParquetLocation {
+    /// The key of this location's entries in the cache of decoded values.
+    id: u64,
     name: String,
     path: PathBuf,
     metadata: ArrowReaderMetadata,
@@ -52,9 +66,24 @@ pub(crate) struct ParquetLocation {
     constants: Vec<Option<ArrayRef>>,
     /// The first row of each row group, and after them the number of rows of the file.
     group_rows: Vec<u64>,
-    /// The decoded values of each row group's columns: `groups * columns` cells.
-    decoded: Vec<Mutex<Option<ArrayRef>>>,
+    /// The decoded values of each row group's columns, while the cache or a reader holds
+    /// them: `groups * columns` cells.
+    decoded: Vec<Mutex<Option<Weak<dyn Array>>>>,
 }
+
+/// The footer of a file and its columns, read once.
+pub(crate) struct Loaded {
+    metadata: ArrowReaderMetadata,
+    columns: Vec<FileColumn>,
+}
+
+/// The ids of locations, for the cache of decoded values.
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// How much smaller than its row group a read must be to decode only the rows it asks for:
+/// a read of at most an eighth of a row group that is not decoded decodes those rows, and
+/// anything larger decodes the row group and keeps it.
+const PARTIAL_READ: u64 = 8;
 
 fn failure(message: impl Into<String>) -> TableFailure {
     TableFailure {
@@ -80,10 +109,7 @@ pub(crate) fn check_codec(path: &Path, codec: Compression) -> Result<(), ReadErr
 
 impl ParquetLocation {
     /// Reads the footer of `path` and the columns of the file.
-    fn load(
-        path: &Path,
-        options: &ReadOptions,
-    ) -> Result<(ArrowReaderMetadata, Vec<FileColumn>), ReadError> {
+    pub(crate) fn load(path: &Path, options: &ReadOptions) -> Result<Loaded, ReadError> {
         let problem =
             |error: &dyn std::fmt::Display| ReadError::Io(format!("{}: {error}", path.display()));
         let file = File::open(path).map_err(|error| problem(&error))?;
@@ -129,7 +155,7 @@ impl ParquetLocation {
                 ));
             }
         }
-        Ok((metadata, columns))
+        Ok(Loaded { metadata, columns })
     }
 
     fn new(
@@ -147,6 +173,7 @@ impl ParquetLocation {
         }
         let cells = (group_rows.len() - 1) * columns.len();
         Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             name: path.display().to_string(),
             path: path.to_path_buf(),
             metadata,
@@ -163,15 +190,11 @@ impl ParquetLocation {
     ///
     /// Behavior: `io.deephaven.parquet.table.ParquetSchemaReader#convertSchema` of the
     /// footer of a file
-    pub(crate) fn file_columns(
-        path: &Path,
-        options: &ReadOptions,
-    ) -> Result<Vec<ColumnDefinition>, ReadError> {
-        let (_, columns) = Self::load(path, options)?;
-        let columns = columns.into_iter();
-        Ok(columns
-            .map(|column| ColumnDefinition::new(column.name, column.column_type))
-            .collect())
+    pub(crate) fn file_columns(loaded: &Loaded) -> Vec<ColumnDefinition> {
+        let columns = loaded.columns.iter();
+        columns
+            .map(|column| ColumnDefinition::new(&column.name, column.column_type.clone()))
+            .collect()
     }
 
     /// [`Self::file_columns`], each with the name of its field in the file.
@@ -179,7 +202,7 @@ impl ParquetLocation {
         path: &Path,
         options: &ReadOptions,
     ) -> Result<Vec<(String, ColumnDefinition)>, ReadError> {
-        let (metadata, columns) = Self::load(path, options)?;
+        let Loaded { metadata, columns } = Self::load(path, options)?;
         let fields = metadata.parquet_schema().root_schema().get_fields();
         let columns = columns.into_iter().map(|column| {
             let field = fields[column.root].name().to_string();
@@ -189,6 +212,12 @@ impl ParquetLocation {
             )
         });
         Ok(columns.collect())
+    }
+
+    /// The key of this location's entries in the cache of decoded values.
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// The number of row groups of the file.
@@ -205,13 +234,23 @@ impl ParquetLocation {
     /// Behavior: `io.deephaven.parquet.table.location.ParquetTableLocation#makeColumnLocation`
     /// and `ParquetColumnLocation#exists`; Java converts between some types where a file
     /// disagrees with the definition, which is not ported.
+    ///
+    /// `loaded` is the footer of the file when it has been read already.
     pub(crate) fn open(
         path: &Path,
+        loaded: Option<Loaded>,
         definition: &TableDefinition,
         options: &ReadOptions,
         partitions: &[(&str, ArrayRef)],
     ) -> Result<Self, ReadError> {
-        let (metadata, mut found) = Self::load(path, options)?;
+        let loaded = match loaded {
+            Some(loaded) => loaded,
+            None => Self::load(path, options)?,
+        };
+        let Loaded {
+            metadata,
+            columns: mut found,
+        } = loaded;
         let mut columns = Vec::with_capacity(definition.columns().len());
         let mut constants = Vec::with_capacity(definition.columns().len());
         for wanted in definition.columns() {
@@ -248,11 +287,19 @@ impl ParquetLocation {
         Ok(Self::new(path, metadata, columns, types, constants))
     }
 
-    /// Decodes the values of row group `group` of the file column `column`.
-    fn decode(&self, group: usize, column: &FileColumn) -> Result<ArrayRef, TableFailure> {
+    /// Decodes the values of row group `group` of the file column `column`: all of them,
+    /// or with `ranges`, those of these rows of the group, in order.
+    fn decode(
+        &self,
+        file: &Opened,
+        group: usize,
+        column: &FileColumn,
+        ranges: Option<&[Range<usize>]>,
+    ) -> Result<ArrayRef, TableFailure> {
         let problem = |error: &dyn std::fmt::Display| failure(format!("{}: {error}", self.name));
         let named = |message: String| problem(&format_args!("column {}: {message}", column.name));
-        let rows = (self.group_rows[group + 1] - self.group_rows[group]) as usize;
+        let group_size = (self.group_rows[group + 1] - self.group_rows[group]) as usize;
+        let rows = ranges.map_or(group_size, |ranges| ranges.iter().map(Range::len).sum());
         let descriptor = self.metadata.parquet_schema().column(column.leaf);
         if column.nested && descriptor.max_def_level() > 1 {
             // Behavior: `io.deephaven.parquet.base.ColumnPageReaderImpl`, which refuses a
@@ -263,7 +310,7 @@ impl ParquetLocation {
             ));
         }
         let values = if let Some(LogicalType::Decimal(decimal)) = schema::annotation(&descriptor) {
-            let raw = self.raw(group, column.leaf, rows).map_err(named)?;
+            let raw = self.raw(file, group, column.leaf, rows).map_err(named)?;
             let decimal = Decimal {
                 precision: decimal.precision,
                 scale: decimal.scale,
@@ -272,15 +319,18 @@ impl ParquetLocation {
             };
             decimal.cells(raw).map_err(named)?
         } else {
-            let file = File::open(&self.path).map_err(|error| problem(&error))?;
             let projection = ProjectionMask::roots(self.metadata.parquet_schema(), [column.root]);
-            let reader =
-                ParquetRecordBatchReaderBuilder::new_with_metadata(file, self.metadata.clone())
-                    .with_projection(projection)
-                    .with_row_groups(vec![group])
-                    .with_batch_size(rows.max(1))
-                    .build()
-                    .map_err(|error| problem(&error))?;
+            let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+                file.clone(),
+                self.metadata.clone(),
+            )
+            .with_projection(projection)
+            .with_row_groups(vec![group])
+            .with_batch_size(rows.max(1));
+            if let Some(ranges) = ranges {
+                builder = builder.with_row_selection(selection(ranges));
+            }
+            let reader = builder.build().map_err(|error| problem(&error))?;
             let mut batches = Vec::new();
             for batch in reader {
                 let batch = batch.map_err(|error| problem(&error))?;
@@ -310,14 +360,51 @@ impl ParquetLocation {
         Ok(values)
     }
 
+    /// Whether a read of some rows of `column` may decode those rows alone: whether no
+    /// value of the column can fail to convert to its column type, so that leaving rows
+    /// out cannot leave out an error. A decimal, a time of day, a date and time, an
+    /// unsigned long that must fit a long, a timestamp in a unit other than nanoseconds
+    /// and a list are always decoded a row group at a time.
+    fn reads_rows_alone(&self, column: &FileColumn) -> bool {
+        let descriptor = self.metadata.parquet_schema().column(column.leaf);
+        if matches!(
+            schema::annotation(&descriptor),
+            Some(LogicalType::Decimal(_))
+        ) {
+            return false;
+        }
+        match &column.column_type {
+            ColumnType::Boolean
+            | ColumnType::Byte
+            | ColumnType::Char
+            | ColumnType::Short
+            | ColumnType::Int
+            | ColumnType::Float
+            | ColumnType::Double
+            | ColumnType::String
+            | ColumnType::LocalDate => true,
+            ColumnType::Long => column.unsigned_long != Some(UnsignedLongTarget::Long),
+            ColumnType::Instant => matches!(
+                self.metadata.schema().field(column.root).data_type(),
+                DataType::Timestamp(TimeUnit::Nanosecond, _)
+            ),
+            _ => false,
+        }
+    }
+
     /// The values of the leaf column `leaf` in row group `group` as the file holds them,
     /// before any logical type: an integer as the bytes of its two's complement, bytes as
     /// they are, and `None` for a value that is left out.
-    fn raw(&self, group: usize, leaf: usize, rows: usize) -> Result<Raw, String> {
+    fn raw(&self, file: &Opened, group: usize, leaf: usize, rows: usize) -> Result<Raw, String> {
         let text = |error: &dyn std::fmt::Display| error.to_string();
-        let file = File::open(&self.path).map_err(|error| text(&error))?;
-        let reader = SerializedFileReader::new(file).map_err(|error| text(&error))?;
-        let row_group = reader.get_row_group(group).map_err(|error| text(&error))?;
+        let footer = self.metadata.metadata();
+        let row_group = SerializedRowGroupReader::new(
+            Arc::new(file.clone()),
+            footer.row_group(group),
+            footer.page_index_for_row_group(group),
+            Arc::new(ReaderProperties::builder().build()),
+        )
+        .map_err(|error| text(&error))?;
         let column = row_group
             .get_column_reader(leaf)
             .map_err(|error| text(&error))?;
@@ -351,9 +438,19 @@ impl ParquetLocation {
         Ok(Raw { values, bytes })
     }
 
-    /// The values of row group `group` of the table column `column`, decoded once.
+    /// The decoded values of row group `group` of the table column `column`, if the cache
+    /// or a reader holds them.
+    fn cached(&self, group: usize, column: usize) -> Option<ArrayRef> {
+        let cell = &self.decoded[group * self.columns.len() + column];
+        let cell = cell.lock().unwrap_or_else(PoisonError::into_inner);
+        cell.as_ref().and_then(Weak::upgrade)
+    }
+
+    /// The values of row group `group` of the table column `column`, decoded once while
+    /// they are held.
     fn group(
         &self,
+        file: &Opened,
         group: usize,
         column: usize,
         source: &FileColumn,
@@ -361,12 +458,148 @@ impl ParquetLocation {
         let cell = &self.decoded[group * self.columns.len() + column];
         // held while decoding, so that two readers of one cell decode it once
         let mut cell = cell.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(values) = cell.as_ref() {
-            return Ok(values.clone());
+        if let Some(values) = cell.as_ref().and_then(Weak::upgrade) {
+            return Ok(values);
         }
-        let values = self.decode(group, source)?;
-        *cell = Some(values.clone());
+        let values = self.decode(file, group, source, None)?;
+        *cell = Some(Arc::downgrade(&values));
         Ok(values)
+    }
+}
+
+/// The rows `ranges` of a row group, in order, as a selection of the Parquet reader.
+fn selection(ranges: &[Range<usize>]) -> RowSelection {
+    let mut selectors = Vec::with_capacity(2 * ranges.len());
+    let mut next = 0;
+    for range in ranges {
+        if range.start > next {
+            selectors.push(RowSelector::skip(range.start - next));
+        }
+        selectors.push(RowSelector::select(range.len()));
+        next = range.end;
+    }
+    RowSelection::from(selectors)
+}
+
+/// The rows `ranges`, in order, of `values`.
+fn pick(values: &ArrayRef, ranges: &[Range<usize>]) -> Result<ArrayRef, String> {
+    if let [one] = ranges {
+        return Ok(values.slice(one.start, one.len()));
+    }
+    let end = ranges.last().map_or(0, |range| range.end);
+    let mut mask = BooleanBufferBuilder::new(end);
+    for range in ranges {
+        mask.append_n(range.start - mask.len(), false);
+        mask.append_n(range.len(), true);
+    }
+    let mask = BooleanArray::new(mask.finish(), None);
+    filter(&values.slice(0, end), &mask).map_err(|error| error.to_string())
+}
+
+/// `value`, an array of one element, repeated `rows` times.
+fn repeated(value: &ArrayRef, rows: usize) -> Result<ArrayRef, String> {
+    if value.is_null(0) {
+        return Ok(new_null_array(value.data_type(), rows));
+    }
+    let repeated: ArrayRef = downcast_primitive_array!(
+        value => repeated_primitive(value, rows),
+        DataType::Utf8 => Arc::new(StringArray::new_repeated(value.as_string::<i32>().value(0), rows)),
+        DataType::Boolean => {
+            let bit = value.as_boolean().value(0);
+            let bits = if bit { BooleanBuffer::new_set(rows) } else { BooleanBuffer::new_unset(rows) };
+            Arc::new(BooleanArray::new(bits, None))
+        }
+        _ => {
+            let first = UInt32Array::from_value(0, rows);
+            take(value, &first, None).map_err(|error| error.to_string())?
+        }
+    );
+    Ok(repeated)
+}
+
+/// The first value of `value` repeated `rows` times.
+fn repeated_primitive<T: ArrowPrimitiveType>(value: &PrimitiveArray<T>, rows: usize) -> ArrayRef {
+    let values = PrimitiveArray::<T>::from_value(value.value(0), rows);
+    Arc::new(values.with_data_type(value.data_type().clone()))
+}
+
+/// A file opened once for the reads of one call, read at an offset without a position of
+/// its own, so that the threads of the call can read it at once.
+#[derive(Clone)]
+struct Opened {
+    file: Arc<File>,
+    length: u64,
+}
+
+impl Opened {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        Ok(Self {
+            file: Arc::new(file),
+            length,
+        })
+    }
+}
+
+/// Reads at `offset` of `file` into `buffer`, without moving a position.
+fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::read_at(file, buffer, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_read(file, buffer, offset)
+    }
+}
+
+impl Length for Opened {
+    fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+impl ChunkReader for Opened {
+    type T = BufReader<At>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        Ok(BufReader::new(At {
+            file: self.file.clone(),
+            offset: start,
+        }))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let mut buffer = vec![0; length];
+        let mut read = 0;
+        while read < length {
+            match read_at(&self.file, &mut buffer[read..], start + read as u64) {
+                Ok(0) => {
+                    return Err(ParquetError::EOF(format!(
+                        "Expected to read {length} bytes, read only {read}"
+                    )))
+                }
+                Ok(count) => read += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(buffer.into())
+    }
+}
+
+/// A reader of an [`Opened`] file from an offset on.
+struct At {
+    file: Arc<File>,
+    offset: u64,
+}
+
+impl Read for At {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = read_at(&self.file, buffer, self.offset)?;
+        self.offset += count as u64;
+        Ok(count)
     }
 }
 
@@ -660,6 +893,20 @@ fn to_column_type(
     sentinels_to_nulls(&values).map_err(|failure| failure.message)
 }
 
+impl Drop for ParquetLocation {
+    fn drop(&mut self) {
+        cache::forget(self.id);
+    }
+}
+
+/// How a row group gives the rows a read asks of it.
+enum Source {
+    /// Its decoded values, of which the rows are picked.
+    Group(ArrayRef),
+    /// The rows themselves, decoded alone.
+    Rows(ArrayRef),
+}
+
 impl TableLocation for ParquetLocation {
     fn name(&self) -> &str {
         &self.name
@@ -671,35 +918,99 @@ impl TableLocation for ParquetLocation {
 
     fn read(&self, column: usize, rows: Range<u64>) -> Result<ArrayRef, TableFailure> {
         let size = (rows.end - rows.start) as usize;
-        if let Some(value) = &self.constants[column] {
-            let first = UInt32Array::from_value(0, size);
-            return take(value, &first, None).map_err(|error| failure(error.to_string()));
+        if size == 0 {
+            return Ok(new_null_array(&self.types[column].arrow_type(), 0));
         }
-        let Some(source) = &self.columns[column] else {
-            return Ok(new_null_array(&self.types[column].arrow_type(), size));
-        };
         let mut pieces = Vec::new();
-        // the first group that ends after the first row
-        let first = self.group_rows[1..].partition_point(|end| *end <= rows.start);
-        for group in first..self.group_rows.len() - 1 {
-            let start = self.group_rows[group];
-            if start >= rows.end {
-                break;
-            }
-            let values = self.group(group, column, source)?;
-            let from = rows.start.max(start);
-            let to = rows.end.min(self.group_rows[group + 1]);
-            pieces.push(values.slice((from - start) as usize, (to - from) as usize));
-        }
+        let rows = RowSet::from_range(rows.start as RowKey, rows.end as RowKey - 1);
+        self.read_rows(column, &rows, &mut pieces)?;
         match pieces.as_slice() {
             [one] => Ok(one.clone()),
             many => {
                 let arrays: Vec<&dyn Array> = many.iter().map(|piece| piece.as_ref()).collect();
-                if arrays.is_empty() {
-                    return Ok(new_null_array(&self.types[column].arrow_type(), 0));
-                }
                 concat(&arrays).map_err(|error| failure(format!("{}: {error}", self.name)))
             }
         }
+    }
+
+    /// Decodes each row group the rows lie in once, the groups that are not decoded yet on
+    /// several threads, and answers a piece for each group: a slice of its values, the
+    /// rows picked from them, or for a few rows of a group that is not decoded, those rows
+    /// decoded alone.
+    fn read_rows(
+        &self,
+        column: usize,
+        rows: &RowSet,
+        pieces: &mut Vec<ArrayRef>,
+    ) -> Result<(), TableFailure> {
+        let size = rows.size() as usize;
+        if let Some(value) = &self.constants[column] {
+            let values = repeated(value, size);
+            pieces.push(values.map_err(|error| failure(format!("{}: {error}", self.name)))?);
+            return Ok(());
+        }
+        let Some(source) = &self.columns[column] else {
+            pieces.push(new_null_array(&self.types[column].arrow_type(), size));
+            return Ok(());
+        };
+        // the rows of each row group they lie in, counted from the group's first row
+        let mut wanted: Vec<(usize, Vec<Range<usize>>)> = Vec::new();
+        let mut group = 0;
+        for range in rows.ranges() {
+            let (mut from, to) = (range.first() as u64, range.last() as u64 + 1);
+            while from < to {
+                while self.group_rows[group + 1] <= from {
+                    group += 1;
+                }
+                let start = self.group_rows[group];
+                let end = self.group_rows[group + 1].min(to);
+                let piece = (from - start) as usize..(end - start) as usize;
+                match wanted.last_mut() {
+                    Some((last, ranges)) if *last == group => ranges.push(piece),
+                    _ => wanted.push((group, vec![piece])),
+                }
+                from = end;
+            }
+        }
+        let held: Vec<Option<ArrayRef>> = wanted
+            .iter()
+            .map(|(group, _)| self.cached(*group, column))
+            .collect();
+        let missing: Vec<usize> = (0..wanted.len()).filter(|i| held[*i].is_none()).collect();
+        let mut decoded: Vec<Result<Source, TableFailure>> = Vec::new();
+        if !missing.is_empty() {
+            let file = Opened::open(&self.path)
+                .map_err(|error| failure(format!("{}: {error}", self.name)))?;
+            let alone = self.reads_rows_alone(source);
+            decoded = map_pieces(missing.len(), |piece| {
+                let (group, ranges) = &wanted[missing[piece]];
+                let group_size = self.group_rows[group + 1] - self.group_rows[*group];
+                let count: usize = ranges.iter().map(Range::len).sum();
+                if alone && count as u64 * PARTIAL_READ <= group_size {
+                    let values = self.decode(&file, *group, source, Some(ranges))?;
+                    Ok(Source::Rows(values))
+                } else {
+                    Ok(Source::Group(self.group(&file, *group, column, source)?))
+                }
+            });
+        }
+        let mut decoded = decoded.into_iter();
+        for ((group, ranges), held) in wanted.iter().zip(held) {
+            let source = match held {
+                Some(values) => Source::Group(values),
+                None => decoded.next().expect("a piece for each missing group")?,
+            };
+            match source {
+                Source::Rows(values) => pieces.push(values),
+                Source::Group(values) => {
+                    // in the order of the rows, whichever thread decoded them
+                    cache::keep((self.id, group * self.columns.len() + column), &values);
+                    let picked = pick(&values, ranges);
+                    pieces
+                        .push(picked.map_err(|error| failure(format!("{}: {error}", self.name)))?);
+                }
+            }
+        }
+        Ok(())
     }
 }
