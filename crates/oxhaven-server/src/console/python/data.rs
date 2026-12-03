@@ -543,6 +543,41 @@ assert list(grouped.iter_dict(["K"])) == [{"K": 0}, {"K": 1}]
         );
     }
 
+    /// The texts of a pandas column of strings, a missing one null, as the reference's
+    /// `numpy.array` of them holds them: without the NULs at their ends when none is
+    /// missing. A frame with a column of a pyarrow type goes through pyarrow, and the
+    /// table does not change when the frame does afterwards, as Java's, which copies.
+    ///
+    /// Behavior: `deephaven.pandas._map_na`, `deephaven.pandas.to_table`
+    #[tokio::test]
+    async fn a_table_of_a_frame_holds_its_own_values() {
+        let python = Python::start().await;
+        python.run(
+            r#"
+try:
+    import numpy as np
+    import pandas as pd
+    import pyarrow as pa
+except ImportError:
+    pa = None
+if pa is not None:
+    from deephaven import _engine, pandas as dhpd
+    def texts(values):
+        frame = pd.DataFrame({"S": pd.array(values, dtype="string")})
+        return _engine.native.column_values(dhpd.to_table(frame).j_table, ["S"])[0]
+    assert texts(["a\0", "b\0c", "d"]) == ["a", "b\0c", "d"], texts(["a\0", "b\0c", "d"])
+    assert texts(["a\0", None, "d"]) == ["a\0", None, "d"]
+    assert texts(["a", None, ""]) == ["a", None, ""]
+    assert texts([None, None]) == [None, None] and texts([]) == []
+if pa is not None:
+    frame = pd.DataFrame({"A": np.arange(3, dtype=np.int64), "B": pd.array([1, 2, 3], dtype="int64[pyarrow]")})
+    shared = dhpd.to_table(frame)
+    frame.iloc[0, 0] = 100
+    assert dhpd.to_pandas(shared)["A"].tolist() == [0, 1, 2]
+"#,
+        );
+    }
+
     /// Behavior: `io.deephaven.extensions.barrage.util.BarrageUtil#convertArrowSchema`
     #[tokio::test]
     async fn the_libraries_convert_where_they_are_installed() {

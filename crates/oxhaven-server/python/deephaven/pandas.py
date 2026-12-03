@@ -186,7 +186,14 @@ def _map_na(array):
     if isinstance(pd_dtype, pd.BooleanDtype) or pd_dtype == pd.ArrowDtype(pa.bool_()):
         return np.array([null_value if v is pd.NA else v for v in array])
     if isinstance(pd_dtype, pd.StringDtype):
-        return np.array([None if (v is pd.NA or v is np.nan) else v for v in array])
+        # the texts, `None` for a missing one, as the reference's `numpy.array` of them
+        # holds them: of numpy's type of texts if none is missing, which drops the NULs at
+        # the end of a text, else of objects
+        values = array.to_numpy(dtype=object, na_value=None)
+        texts = values.tolist()
+        if not texts or (None not in texts and "\0" in "".join(texts)):
+            return np.array(texts)
+        return values
     if null_value is not None:
         return array.fillna(null_value)
     return array
@@ -215,7 +222,10 @@ def to_table(df: pd.DataFrame, cols: Optional[List[str]] = None, infer_objects: 
 
     if _is_dtype_backend_supported and any(isinstance(frame[col].dtype, pd.ArrowDtype) for col in cols):
         try:
-            return arrow.to_table(pa.Table.from_pandas(df=frame, columns=cols))
+            # pyarrow shares the memory of a numpy column without nulls, which the frame
+            # can change afterwards; the table holds a copy, as Java's does. A column of
+            # a pyarrow type is not copied: its memory does not change.
+            return arrow.to_table(pa.Table.from_pandas(df=frame.copy(deep=True), columns=cols))
         except Exception as e:
             # The reference goes on to the numpy types whatever failed. A failure for
             # something Java reads and this server does not yet is not one Java has:
