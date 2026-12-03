@@ -3,7 +3,7 @@
 import decimal
 import json
 import struct
-from collections import namedtuple
+from collections import Counter, namedtuple
 from collections.abc import Iterable, Mapping
 from enum import Enum, auto
 from typing import Any, Dict, Generator, List, Optional, Sequence, Tuple, Union
@@ -103,7 +103,9 @@ class TableDefinition(Mapping):
         else:
             raise DHError(f"Unexpected TableDefinitionLike type: {type(table_definition)}")
         names = [column.name for column in columns]
-        duplicates = sorted({name for name in names if names.count(name) > 1}, key=names.index)
+        counts = Counter(names)
+        # in the order of their first places
+        duplicates = [name for name in dict.fromkeys(names) if counts[name] > 1]
         if duplicates:
             # Behavior: `io.deephaven.engine.table.TableDefinition#checkDuplicateNames`
             raise RuntimeError(
@@ -224,7 +226,8 @@ class Table:
         if not isinstance(j_table, _oxhaven.TableHandle):
             raise DHError(message=f"not a table handle: {type(j_table).__name__}")
         self._j_table = j_table
-        self._definition = TableDefinition(j_table)
+        # read from the engine when first asked for
+        self._defined = None
         liveness_scope._created(self)
 
     @property
@@ -246,9 +249,15 @@ class Table:
         if self._j_table is not None:
             if self._j_table.holders() > 1:
                 return False
-            self._definition = TableDefinition(self._definition)
+            self._defined = TableDefinition(self._definition)
             self._j_table = None
         return True
+
+    @property
+    def _definition(self) -> TableDefinition:
+        if self._defined is None:
+            self._defined = TableDefinition(self.j_table)
+        return self._defined
 
     @property
     def update_graph(self) -> UpdateGraph:

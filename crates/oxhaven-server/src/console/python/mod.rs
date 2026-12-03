@@ -78,13 +78,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use arrow::array::{
-    new_empty_array, Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int16Array,
-    Int32Array, Int64Array, Int8Array, ListArray, StringArray, TimestampNanosecondArray,
-    UInt16Array,
+    new_empty_array, Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, ListArray,
+    PrimitiveArray, StringArray, StringBuilder,
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::concat;
-use arrow::datatypes::DataType;
+use arrow::datatypes::{
+    DataType, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    TimestampNanosecondType, UInt16Type,
+};
+use oxhaven_column::sentinel::sentinels_to_nulls;
 use oxhaven_column::FlatSource;
 use oxhaven_contracts::graph::locked;
 use oxhaven_contracts::rowset::RowSet;
@@ -95,6 +98,7 @@ use oxhaven_engine::table::{QueryTable, TableSpec};
 use oxhaven_proto::grpc::batch_table_request::operation::Op;
 use oxhaven_proto::grpc::batch_table_request::Operation;
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
+use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString};
@@ -314,6 +318,9 @@ fn table_op(
 /// that `deephaven.dtypes.array` made: `None` or the value Java reserves for null in the
 /// type is a null (PARITY.md, "Null representation in the Java engine"), an instant is its
 /// nanoseconds since the epoch, and a cell of an array column is a list.
+///
+/// The values of a primitive type come as the Java array itself, whose buffer is read at
+/// once; strings come as a list.
 fn input_values(column_type: &ColumnType, values: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     fn items<'py, T>(values: &Bound<'py, PyAny>) -> PyResult<Vec<Option<T>>>
     where
@@ -321,30 +328,48 @@ fn input_values(column_type: &ColumnType, values: &Bound<'_, PyAny>) -> PyResult
     {
         values.extract()
     }
-    fn without<T: PartialEq>(values: Vec<Option<T>>, null: T) -> Vec<Option<T>> {
-        let keep = |value: Option<T>| value.filter(|value| *value != null);
-        values.into_iter().map(keep).collect()
+    fn with_nulls<T: ArrowPrimitiveType>(array: PrimitiveArray<T>) -> PyResult<ArrayRef> {
+        sentinels_to_nulls(&(Arc::new(array) as ArrayRef))
+            .map_err(|failure| PyRuntimeError::new_err(failure.message))
+    }
+    fn primitive<'py, T>(values: &Bound<'py, PyAny>) -> PyResult<ArrayRef>
+    where
+        T: ArrowPrimitiveType,
+        T::Native: Element + for<'a> FromPyObject<'a, 'py>,
+    {
+        let array = match buffer_values::<T>(values)? {
+            Some(array) => array,
+            None => items::<T::Native>(values)?.into_iter().collect(),
+        };
+        with_nulls(array)
     }
     Ok(match column_type {
         ColumnType::Boolean => Arc::new(BooleanArray::from(items::<bool>(values)?)),
-        ColumnType::Byte => Arc::new(Int8Array::from(without(items(values)?, i8::MIN))),
-        ColumnType::Char => Arc::new(UInt16Array::from(without(items(values)?, u16::MAX))),
-        ColumnType::Short => Arc::new(Int16Array::from(without(items(values)?, i16::MIN))),
-        ColumnType::Int => Arc::new(Int32Array::from(without(items(values)?, i32::MIN))),
-        ColumnType::Long => Arc::new(Int64Array::from(without(items(values)?, i64::MIN))),
-        ColumnType::Float => {
+        ColumnType::Byte => primitive::<Int8Type>(values)?,
+        ColumnType::Char => primitive::<UInt16Type>(values)?,
+        ColumnType::Short => primitive::<Int16Type>(values)?,
+        ColumnType::Int => primitive::<Int32Type>(values)?,
+        ColumnType::Long => primitive::<Int64Type>(values)?,
+        ColumnType::Float => with_nulls(match buffer_values::<Float32Type>(values)? {
+            Some(array) => array,
             // the values are doubles that hold floats: `deephaven.dtypes` has rounded them
-            let floats = items::<f64>(values)?.into_iter();
-            let floats = floats
+            None => (items::<f64>(values)?.into_iter())
                 .map(|value| value.map(|value| value as f32))
-                .collect();
-            Arc::new(Float32Array::from(without(floats, -f32::MAX)))
-        }
-        ColumnType::Double => Arc::new(Float64Array::from(without(items(values)?, -f64::MAX))),
-        ColumnType::String => Arc::new(StringArray::from(items::<String>(values)?)),
+                .collect(),
+        })?,
+        ColumnType::Double => primitive::<Float64Type>(values)?,
+        ColumnType::String => match list_strings(values)? {
+            Some(array) => Arc::new(array),
+            None => Arc::new(StringArray::from(items::<String>(values)?)),
+        },
         ColumnType::Instant => {
-            let nanos = without(items::<i64>(values)?, i64::MIN);
-            Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
+            let nanos = primitive::<TimestampNanosecondType>(values)?;
+            Arc::new(
+                nanos
+                    .as_primitive::<TimestampNanosecondType>()
+                    .clone()
+                    .with_timezone("UTC"),
+            )
         }
         ColumnType::Array(element) => {
             let DataType::List(field) = column_type.arrow_type() else {
@@ -384,6 +409,47 @@ fn input_values(column_type: &ColumnType, values: &Bound<'_, PyAny>) -> PyResult
             )))
         }
     })
+}
+
+/// The values of a one-dimensional buffer of `T`'s values, as a Java array of a primitive
+/// type keeps them (`jpy._PrimitiveArray`, an `array.array`), copied at once and without
+/// nulls; `None` for values without such a buffer, which are read one by one.
+fn buffer_values<T>(values: &Bound<'_, PyAny>) -> PyResult<Option<PrimitiveArray<T>>>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Element,
+{
+    let Ok(buffer) = PyBuffer::<T::Native>::get(values) else {
+        return Ok(None);
+    };
+    if buffer.dimensions() != 1 {
+        return Ok(None);
+    }
+    let cells = buffer.to_vec(values.py())?;
+    Ok(Some(PrimitiveArray::new(cells.into(), None)))
+}
+
+/// The strings of a list of `str` and `None`, `None` a null, read in place; `None` for
+/// anything else, which `FromPyObject` reads or refuses with its own text.
+fn list_strings(values: &Bound<'_, PyAny>) -> PyResult<Option<StringArray>> {
+    let Ok(list) = values.cast::<PyList>() else {
+        return Ok(None);
+    };
+    let mut builder = StringBuilder::with_capacity(list.len(), 0);
+    for item in list.iter() {
+        if item.is_none() {
+            builder.append_null();
+            continue;
+        }
+        let Ok(text) = item.cast::<PyString>() else {
+            return Ok(None);
+        };
+        let Ok(text) = text.to_str() else {
+            return Ok(None);
+        };
+        builder.append_value(text);
+    }
+    Ok(Some(builder.finish()))
 }
 
 /// A static table from `(name, Java class name of the type, values)` triples; the class

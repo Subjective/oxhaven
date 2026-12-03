@@ -1,0 +1,49 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "java",
+   "case": "to_pandas_numpy",
+   "startup_s": 5.76,
+   "idle_mb": 434,
+   "before_mb": 699,
+   "seconds": 0.813,
+   "peak_mb": 988,
+   "after_mb": 873,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_pandas_numpy",
+   "startup_s": 0.95,
+   "idle_mb": 57,
+   "before_mb": 336,
+   "seconds": 0.751,
+   "peak_mb": 682,
+   "after_mb": 385,
+   "rep": 0
+  },
+  {
+   "server": "java",
+   "case": "to_numpy",
+   "startup_s": 5.9,
+   "idle_mb": 449,
+   "before_mb": 675,
+   "seconds": 0.132,
+   "peak_mb": 744,
+   "after_mb": 750,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_numpy",
+   "startup_s": 1.06,
+   "idle_mb": 56,
+   "before_mb": 228,
+   "seconds": 0.075,
+   "peak_mb": 272,
+   "after_mb": 199,
+   "rep": 0
+  }
+ ]
+}

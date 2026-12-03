@@ -16,7 +16,7 @@ use crate::failure;
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Int8Array, PrimitiveArray,
 };
-use arrow::buffer::{NullBuffer, ScalarBuffer};
+use arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use arrow::datatypes::{
     DataType, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, TimeUnit,
     TimestampNanosecondType, UInt16Type,
@@ -62,19 +62,32 @@ where
     T::Native: PartialEq,
 {
     let array = array.as_primitive::<T>();
+    let values = array.values();
+    // An array without a validity buffer, or with one but no nulls, has none after either
+    // conversion; its values are shared, not copied.
+    let nulls = array.nulls().filter(|nulls| nulls.null_count() > 0);
     let converted = match direction {
-        Direction::ToSentinels => {
-            let values: ScalarBuffer<T::Native> =
-                array.iter().map(|v| v.unwrap_or(sentinel)).collect();
-            PrimitiveArray::<T>::new(values, None)
-        }
+        Direction::ToSentinels => match nulls {
+            None => PrimitiveArray::<T>::new(values.clone(), None),
+            Some(nulls) => {
+                let filled: ScalarBuffer<T::Native> = values
+                    .iter()
+                    .zip(nulls.iter())
+                    .map(|(value, valid)| if valid { *value } else { sentinel })
+                    .collect();
+                PrimitiveArray::<T>::new(filled, None)
+            }
+        },
         Direction::ToNulls => {
-            let valid: NullBuffer = array
-                .iter()
-                .map(|v| v.is_some_and(|v| v != sentinel))
-                .collect();
-            let valid = (valid.null_count() > 0).then_some(valid);
-            PrimitiveArray::<T>::new(array.values().clone(), valid)
+            let valid = if values.contains(&sentinel) {
+                let not_sentinel =
+                    BooleanBuffer::collect_bool(values.len(), |i| values[i] != sentinel);
+                NullBuffer::union(nulls, Some(&NullBuffer::new(not_sentinel)))
+                    .filter(|valid| valid.null_count() > 0)
+            } else {
+                nulls.cloned()
+            };
+            PrimitiveArray::<T>::new(values.clone(), valid)
         }
     };
     Arc::new(converted.with_data_type(array.data_type().clone()))
@@ -308,6 +321,78 @@ mod tests {
         let unsigned: ArrayRef = Arc::new(arrow::array::UInt32Array::from(vec![1]));
         assert!(nulls_to_sentinels(&unsigned).is_err());
         assert!(sentinels_to_nulls(&unsigned).is_err());
+    }
+
+    /// The conversions value by value, as the definitions say, to compare the bulk ones with.
+    fn by_value(array: &Int64Array, direction: Direction) -> Int64Array {
+        match direction {
+            Direction::ToSentinels => array.iter().map(|v| Some(v.unwrap_or(NULL_LONG))).collect(),
+            Direction::ToNulls => array
+                .iter()
+                .map(|v| v.filter(|v| *v != NULL_LONG))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn bulk_conversions_match_value_by_value_ones() {
+        // lengths across the 64-bit words of a bitmap, slices at offsets that are not a
+        // word's, nulls and sentinels in every combination: none, some, under each other
+        for length in [0, 1, 63, 64, 65, 130] {
+            for (null_every, sentinel_every) in [(0, 0), (3, 0), (0, 5), (3, 5), (2, 4), (1, 1)] {
+                let cells = (0..length + 3).map(|i: usize| {
+                    if null_every > 0 && i.is_multiple_of(null_every) {
+                        None
+                    } else if sentinel_every > 0 && i.is_multiple_of(sentinel_every) {
+                        Some(NULL_LONG)
+                    } else {
+                        Some(i as i64)
+                    }
+                });
+                let whole = Int64Array::from(cells.collect::<Vec<_>>());
+                for array in [whole.clone(), whole.slice(3, length)] {
+                    let input: ArrayRef = Arc::new(array.clone());
+                    for direction in [Direction::ToSentinels, Direction::ToNulls] {
+                        let converted = convert(&input, direction).unwrap();
+                        let expected = by_value(&array, direction);
+                        let case = format!("{length} {null_every} {sentinel_every}");
+                        assert_eq!(converted.as_primitive::<Int64Type>(), &expected, "{case}");
+                        // no validity buffer where there is no null
+                        assert_eq!(
+                            converted.nulls().is_some(),
+                            expected.null_count() > 0,
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_validity_buffer_without_nulls_is_dropped() {
+        let values = ScalarBuffer::from(vec![1i32, 2, 3]);
+        let all_valid = NullBuffer::new_valid(3);
+        let input: ArrayRef = Arc::new(Int32Array::new(values, Some(all_valid)));
+        for direction in [Direction::ToSentinels, Direction::ToNulls] {
+            let converted = convert(&input, direction).unwrap();
+            assert!(converted.nulls().is_none());
+            assert_eq!(converted.as_primitive::<Int32Type>().values(), &[1, 2, 3]);
+        }
+    }
+
+    #[test]
+    fn values_are_shared_where_nothing_changes() {
+        let input: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        let pointer = |array: &ArrayRef| array.as_primitive::<Int64Type>().values().as_ptr();
+        assert_eq!(
+            pointer(&nulls_to_sentinels(&input).unwrap()),
+            pointer(&input)
+        );
+        assert_eq!(
+            pointer(&sentinels_to_nulls(&input).unwrap()),
+            pointer(&input)
+        );
     }
 
     #[test]

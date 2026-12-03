@@ -434,6 +434,18 @@ def _make(name: str, init):
         else:
             values = [None] * init
     elif _is_sequence(init):
+        if component in _PRIMITIVES:
+            numbers = _numpy_primitives(component, init)
+            if numbers is not None:
+                made = _storage.array.__new__(array_class, _PRIMITIVES[component][1])
+                _storage.array.frombytes(made, numbers)
+                return made
+        elif component == "java.lang.String":
+            strings = _strings(init)
+            if strings is not None:
+                made = object.__new__(array_class)
+                object.__setattr__(made, "_items", strings)
+                return made
         items = _items(init)
         if component in _PRIMITIVES:
             values = [_primitive(component, item, None) for item in items]
@@ -447,6 +459,54 @@ def _make(name: str, init):
     made = object.__new__(array_class)
     object.__setattr__(made, "_items", values)
     return made
+
+
+def _numpy_primitives(component: str, init):
+    """The bytes of the elements of an array of the primitive type `component` made of a
+    one-dimensional numpy array of numbers, converted at once as `_primitive` converts each
+    item; None where that is not sure to give the same, for the items to be converted one by
+    one.
+    """
+    numpy = _sys.modules.get("numpy")
+    if numpy is None or type(init) is not numpy.ndarray or init.ndim != 1:
+        return None
+    _, code, integer = _PRIMITIVES[component]
+    kind, size = init.dtype.kind, init.dtype.itemsize
+    if integer is not None:
+        # `operator.index` takes numpy's integers, all but the unsigned ones beyond 64
+        # bits with a sign; a cast between numpy's integer types keeps the low bits, as
+        # `_wrap` does
+        fits = kind == "i" or (kind == "u" and (size < 8 or not len(init) or init.max() < 2**63))
+        if not fits:
+            return None
+        numbers = init.astype(code, copy=False)
+    elif component in ("float", "double") and kind in "iufb":
+        # `float` of a numpy integer, boolean or real is a C cast to a double, which the
+        # storage of a float casts again, an overflow to an infinity without a warning
+        with numpy.errstate(all="ignore"):
+            numbers = init.astype(numpy.float64, copy=False).astype(code, copy=False)
+    else:
+        return None
+    return numpy.ascontiguousarray(numbers).view(numpy.uint8)
+
+
+def _strings(init):
+    """The elements of an array of `String` made of a list, a tuple or a one-dimensional
+    numpy array of texts whose items are each a `str` or None: the items themselves, as
+    `_element` keeps them. None for anything else, for the items to be converted one by
+    one.
+    """
+    numpy = _sys.modules.get("numpy")
+    if type(init) in (list, tuple):
+        items = list(init)
+    elif numpy is not None and type(init) is numpy.ndarray and init.ndim == 1 and init.dtype.kind in "UO":
+        # a `numpy.str_` is a `str`, which `_element` makes a plain one as `tolist` does
+        items = init.tolist()
+    else:
+        return None
+    if not set(map(type, items)) <= {str, type(None)}:
+        return None
+    return items
 
 
 def _bad_init() -> ValueError:

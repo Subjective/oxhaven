@@ -122,6 +122,56 @@ async fn a_null_constant_in_a_column_is_a_null() {
     );
 }
 
+/// Whether the console's Python has the module `name`.
+pub(super) fn has_module(python: &Python, name: &str) -> bool {
+    let changes = python.console.evaluate(&format!("import {name}"));
+    changes.error.is_none()
+}
+
+/// A column of numpy values is the column of the same values in a list: each Java array
+/// of a primitive type is read as a whole, a null constant is a null, and an integer beyond
+/// the column's type wraps. Runs where numpy is installed.
+#[tokio::test]
+async fn new_table_of_numpy_arrays_is_the_table_of_their_values() {
+    let python = Python::start().await;
+    if !has_module(&python, "numpy") {
+        return;
+    }
+    python.run(
+        "import numpy as np\n\
+         from deephaven import new_table\n\
+         from deephaven.constants import *\n\
+         from deephaven.column import *\n\
+         ints = [NULL_LONG, 1, 2**40 + 7, -1, NULL_INT, NULL_SHORT, NULL_BYTE, NULL_CHAR]\n\
+         reals = [NULL_DOUBLE, 1.5, NULL_DOUBLE, 1.5, float('nan'), NULL_FLOAT, -0.0, 1e300]\n\
+         def columns(i, r):\n\
+         \x20   return [byte_col('B', i), short_col('S', i), char_col('C', i), int_col('I', i),\n\
+         \x20           long_col('L', i), float_col('F', r), double_col('D', r)]\n\
+         def table(i, r):\n\
+         \x20   return new_table(columns(i, r))\n\
+         from_numpy = table(np.array(ints, np.int64), np.array(reals))\n\
+         from_lists = table(ints, reals)\n\
+         from_ints = table(np.array(ints, np.int64), np.array(ints[:8], np.int64))\n\
+         from_int_lists = table(ints, ints[:8])",
+    );
+    let expected = [
+        "B: Byte = 0, 1, 7, -1, 0, 0, , -1",
+        "S: Short = 0, 1, 7, -1, 0, , -128, -1",
+        "C: Char = 0, 1, 7, , 0, 32768, 65408, ",
+        "I: Int = 0, 1, 7, -1, , -32768, -128, 65535",
+        "L: Long = , 1, 1099511627783, -1, -2147483648, -32768, -128, 65535",
+        // a double beyond a float is an infinity, as jpy's C cast makes it
+        "F: Float = -inf, 1.5, -inf, 1.5, NaN, , -0.0, inf",
+        "D: Double = , 1.5, , 1.5, NaN, -3.4028234663852886e38, -0.0, 1e300",
+    ];
+    assert_eq!(described(&python, "from_lists"), expected);
+    assert_eq!(described(&python, "from_numpy"), expected);
+    assert_eq!(
+        described(&python, "from_ints"),
+        described(&python, "from_int_lists")
+    );
+}
+
 #[tokio::test]
 async fn new_table_fails_with_the_text_of_the_reference() {
     let python = Python::start().await;
