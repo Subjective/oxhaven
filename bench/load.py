@@ -208,6 +208,11 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
              't = src.where("A > 90000").update(["Y = A * 2", "Z = B + 1"])'),
         Case("where_select", f"from deephaven import empty_table\nsrc = empty_table({n}).update({formulas!r})",
              't = src.where("A > 90000").select()'),
+        # Half the rows of a table, and of a Parquet file, kept and stored again.
+        Case("where_half_select", f"from deephaven import empty_table\nsrc = empty_table({n}).update({formulas!r})",
+             't = src.where("A > 50000").select()'),
+        Case("read_parquet_where_select", "from deephaven import parquet",
+             f't = parquet.read({pq_path!r}).where("A > 50000").select()'),
     ]
 
 
