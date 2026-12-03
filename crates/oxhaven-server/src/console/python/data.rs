@@ -245,9 +245,10 @@ fn column_values<'py>(
     });
     let read = read.map_err(failure)?;
     let types = indices.iter().map(|index| &definition.columns()[*index]);
+    // each column's cells are let go once they are converted
     types
-        .zip(&read)
-        .map(|(column, values)| numpy_values(py, &column.column_type, values))
+        .zip(read)
+        .map(|(column, values)| numpy_values(py, &column.column_type, &values))
         .collect()
 }
 
@@ -355,10 +356,15 @@ fn table_from_arrow(data: &Bound<'_, PyAny>) -> PyResult<TableHandle> {
     let unreadable = |problem: arrow::error::ArrowError| {
         PyRuntimeError::new_err(format!("unreadable Arrow stream: {problem}"))
     };
-    let reader = RecordBatchStreamReader::try_new(stream).map_err(unreadable)?;
-    let schema = reader.schema();
-    let batches = reader.collect::<Result<Vec<_>, _>>().map_err(unreadable)?;
-    match table_of_batches(&schema, &batches) {
+    // the producer's callbacks take the GIL themselves if they need it, as the Arrow C
+    // stream interface asks of a producer written in Python
+    let made = data.py().detach(|| {
+        let reader = RecordBatchStreamReader::try_new(stream).map_err(unreadable)?;
+        let schema = reader.schema();
+        let batches = reader.collect::<Result<Vec<_>, _>>().map_err(unreadable)?;
+        PyResult::Ok(table_of_batches(&schema, &batches))
+    })?;
+    match made {
         Ok(table) => Ok(TableHandle { table }),
         Err(UploadError::Status(status)) if status.code() == Code::Unimplemented => Err(
             PyNotImplementedError::new_err(error_text(ExportError::Status(status))),
@@ -574,6 +580,33 @@ if pa is not None:
     shared = dhpd.to_table(frame)
     frame.iloc[0, 0] = 100
     assert dhpd.to_pandas(shared)["A"].tolist() == [0, 1, 2]
+"#,
+        );
+    }
+
+    /// A stream whose batches Python code makes is read without the GIL held: the
+    /// producer takes it for each batch.
+    #[tokio::test]
+    async fn a_stream_of_batches_made_in_python_is_read() {
+        let python = Python::start().await;
+        python.run(
+            r#"
+from deephaven import _engine
+from deephaven.table import Table
+try:
+    import pyarrow as pa
+except ImportError:
+    pa = None
+made = None
+if pa is not None:
+    schema = pa.schema([("X", pa.int64())])
+    def batches():
+        for start in range(0, 6, 2):
+            yield pa.record_batch([pa.array([start, start + 1])], schema=schema)
+    reader = pa.RecordBatchReader.from_batches(schema, batches())
+    made = Table(_engine.native.table_from_arrow(reader))
+    assert _engine.native.column_values(made.j_table, ["X"])[0] == bytearray(
+        b"".join(i.to_bytes(8, "little", signed=True) for i in range(6)))
 "#,
         );
     }
