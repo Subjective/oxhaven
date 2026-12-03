@@ -309,3 +309,50 @@ not help: the sorts were 15 to 25 % slower (`sort_two` at 10M rows 1.65 to 1.70 
 9 min instead of about 7.5 min. The workspace keeps the default release profile. The
 console and TLS guides now build and run a release binary: a debug build computes tables
 10 to 50 times more slowly.
+
+## After task 16: every case against Java
+
+`bench/results/2026-12-03-load-after-16.json`, the code of 16.7 as merged, every case against
+Java, three runs each, medians, with the Kafka broker of `kafka_json_append` running on the same
+4 cores throughout. Times under a second on this machine vary by up to two or three times from
+run to run: five Oxhaven cases run again alone right after
+(`2026-12-03-load-after-16-recheck.json`) took 0.20 s (`read_parquet_select_drop`), 0.31 s
+(`read_parquet_dir_select`), 0.20 s (`to_arrow`) and 0.09 s (`update_function`) against the
+0.54, 0.57, 0.31 and 0.16 s below. The per-part sections above, each measured before and after
+on the same machine at the same time, are the better guide to what each change did.
+
+| case | Java s | Oxhaven s | Java before / peak / after MB | Oxhaven before / peak / after MB |
+| --- | ---: | ---: | --- | --- |
+| `idle` | 0.01 | 0.00 | 406 / 406 / 406 | 55 / 55 / 55 |
+| `empty_table_update` | 1.90 | 0.07 | 411 / 655 / 655 | 55 / 199 / 153 |
+| `new_table_numpy` | 1.11 | 0.16 | 542 / 813 / 821 | 235 / 349 / 273 |
+| `pandas_to_table` | 2.34 | 0.37 | 644 / 922 / 922 | 365 / 603 / 447 |
+| `to_pandas` | 0.93 | 0.07 | 666 / 1133 / 1123 | 278 / 389 / 345 |
+| `to_pandas_numpy` | 0.82 | 0.50 | 725 / 989 / 873 | 284 / 632 / 339 |
+| `to_numpy` | 0.17 | 0.05 | 701 / 752 / 753 | 213 / 239 / 192 |
+| `read_csv` | 0.85 | 0.55 | 413 / 702 / 713 | 55 / 276 / 141 |
+| `read_parquet` | 0.29 | 0.00 | 414 / 466 / 423 | 56 / 58 / 58 |
+| `read_parquet_select` | 1.06 | 0.19 | 413 / 579 / 581 | 56 / 250 / 156 |
+| `import_table` | 0.93 | 0.09 | 406 / 781 / 779 | 55 / 218 / 140 |
+| `to_arrow` | 0.86 | 0.31 | 703 / 829 / 820 | 198 / 338 / 176 |
+| `read_parquet_head` | 0.82 | 0.08 | 407 / 478 / 474 | 56 / 88 / 81 |
+| `read_parquet_where_select` | 2.15 | 0.53 | 408 / 543 / 541 | 56 / 243 / 132 |
+| `read_parquet_select_drop` | 0.86 | 0.54 | 408 / 580 / 581 | 56 / 255 / 160 |
+| `read_parquet_dir` | 0.34 | 0.03 | 405 / 451 / 408 | 56 / 67 / 64 |
+| `read_parquet_dir_select` | 1.18 | 0.57 | 423 / 656 / 653 | 56 / 237 / 155 |
+| `update_function` | 1.76 | 0.16 | 410 / 537 / 527 | 56 / 162 / 122 |
+| `update_string_literal` | 1.25 | 0.13 | 411 / 513 / 515 | 55 / 130 / 104 |
+| `where_update` | 0.75 | 0.02 | 643 / 766 / 759 | 198 / 202 / 159 |
+| `where_select` | 0.54 | 0.03 | 679 / 722 / 723 | 200 / 202 / 169 |
+| `where_half_select` | 1.43 | 0.11 | 651 / 747 / 736 | 208 / 233 / 197 |
+| `kafka_json_append` | 5.54 | 3.37 | 417 / 1391 / 1392 | 56 / 290 / 193 |
+
+Oxhaven is now faster than Java in every case, and holds less memory before, at the peak and
+after. Before task 16 it took 6.1 s for `new_table_numpy` (Java 0.9 s), 7.7 s for
+`pandas_to_table` (2.4 s) and 15.5 s for `kafka_json_append` (5.9 s), held 508 MB after
+`read_csv`, and 411 MB after the Kafka load. Startup takes about 1 s against Java's 3 to 5.6 s.
+
+Known leftovers: an upload peaks at about twice the table during the final join;
+`datetime64` columns build one value at a time; Parquet has no page index and opens every file
+of a directory with `_metadata`; the parallel gather of a column still builds a list of row
+numbers; string results of formulas computed in pieces are joined with one copy.
