@@ -254,7 +254,8 @@ struct RegionedSource {
 }
 
 impl RegionedSource {
-    /// Reads the rows `rows`, row keys of region `region` and not empty, onto `pieces`.
+    /// Reads the rows `rows`, counted from the first row of region `region`, onto
+    /// `pieces`.
     fn read_region(
         &self,
         region: usize,
@@ -264,15 +265,16 @@ impl RegionedSource {
         let (Some(first), Some(last)) = (rows.first_row_key(), rows.last_row_key()) else {
             return Ok(());
         };
-        let location = self
-            .regions
-            .get(region)
-            .ok_or_else(|| failure(format!("row key {first} is in no location of the table")))?;
-        let location = location.as_ref();
         let base = first_row_key(region);
-        if (last - base) as u64 >= location.size() {
+        let location = self.regions.get(region).ok_or_else(|| {
+            let first = base + first;
+            failure(format!("row key {first} is in no location of the table"))
+        })?;
+        let location = location.as_ref();
+        if last as u64 >= location.size() {
             return Err(failure(format!(
-                "row key {last} is outside {}, which has {} rows",
+                "row key {} is outside {}, which has {} rows",
+                base + last,
                 location.name(),
                 location.size()
             )));
@@ -280,16 +282,10 @@ impl RegionedSource {
         let start = pieces.len();
         match rows.as_single_range() {
             Some(range) => {
-                let offsets = (range.first() - base) as u64..(range.last() - base) as u64 + 1;
-                pieces.push(location.read(self.column, offsets)?);
+                let rows = range.first() as u64..range.last() as u64 + 1;
+                pieces.push(location.read(self.column, rows)?);
             }
-            None if base == 0 => location.read_rows(self.column, rows, pieces)?,
-            None => {
-                let offsets = rows
-                    .shift(-base)
-                    .map_err(|error| failure(error.to_string()))?;
-                location.read_rows(self.column, &offsets, pieces)?;
-            }
+            None => location.read_rows(self.column, rows, pieces)?,
         }
         let read = &pieces[start..];
         let expected = self.column_type.arrow_type();
@@ -325,23 +321,39 @@ impl ColumnSource for RegionedSource {
             )));
         }
         let mut pieces = Vec::new();
-        let mut next = Some(first);
-        while let Some(key) = next {
-            let region = (key >> ROW_BITS) as usize;
-            let region_first = first_row_key(region);
-            let region_last = region_first | (MAX_LOCATION_ROWS as RowKey - 1);
-            if key == first && last <= region_last {
+        let region = (first >> ROW_BITS) as usize;
+        let base = first_row_key(region);
+        if last >> ROW_BITS == first >> ROW_BITS {
+            // one region: the rows as they are, counted from its first row
+            if base == 0 {
                 self.read_region(region, rows, &mut pieces)?;
-                break;
-            }
-            let in_region = rows.sub_set_by_key_range(region_first, region_last);
-            self.read_region(region, &in_region, &mut pieces)?;
-            next = if last <= region_last {
-                None
             } else {
-                let after = rows.find_or_insertion(region_last + 1);
-                rows.get(after.unwrap_or_else(|position| position))
-            };
+                let rows = rows
+                    .shift(-base)
+                    .map_err(|error| failure(error.to_string()))?;
+                self.read_region(region, &rows, &mut pieces)?;
+            }
+        } else {
+            // the ranges of each region in turn, cut where a region ends
+            let mut region = region;
+            let mut in_region: Vec<RowRange> = Vec::new();
+            for range in rows.ranges() {
+                let mut from = range.first();
+                while from <= range.last() {
+                    let at = (from >> ROW_BITS) as usize;
+                    if at != region {
+                        let ranges = RowSet::from_ranges(in_region.drain(..));
+                        self.read_region(region, &ranges, &mut pieces)?;
+                        region = at;
+                    }
+                    let base = first_row_key(region);
+                    let to = range.last().min(base | (MAX_LOCATION_ROWS as RowKey - 1));
+                    in_region.push(RowRange::new(from - base, to - base));
+                    from = to + 1;
+                }
+            }
+            let ranges = RowSet::from_ranges(in_region);
+            self.read_region(region, &ranges, &mut pieces)?;
         }
         match pieces.as_slice() {
             [] => Ok(new_empty_array(&self.column_type.arrow_type())),
