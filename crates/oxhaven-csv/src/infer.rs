@@ -21,9 +21,12 @@
 
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, StringArray, TimestampNanosecondArray, UInt16Array,
+use arrow::array::{ArrayRef, ArrowPrimitiveType, BooleanArray, NullBufferBuilder, PrimitiveArray};
+use arrow::buffer::{BooleanBuffer, ScalarBuffer};
+use arrow::datatypes::ArrowNativeType;
+use arrow::datatypes::{
+    Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, TimestampNanosecondType,
+    UInt16Type,
 };
 use oxhaven_contracts::schema::ColumnType;
 
@@ -68,23 +71,94 @@ impl Parser {
     }
 }
 
-/// The values of a column, or of a run of its rows.
-#[derive(Debug, Clone, PartialEq)]
+/// The values of a run of rows, and which of them are null.
+pub(crate) struct Run<T> {
+    values: Vec<T>,
+    nulls: NullBufferBuilder,
+}
+
+impl<T: Default> Run<T> {
+    fn with_capacity(rows: usize) -> Self {
+        Run {
+            values: Vec::with_capacity(rows),
+            nulls: NullBufferBuilder::new(rows),
+        }
+    }
+
+    fn push(&mut self, value: T) {
+        self.values.push(value);
+        self.nulls.append_non_null();
+    }
+
+    fn push_nulls(&mut self, rows: usize) {
+        self.values
+            .extend(std::iter::repeat_with(T::default).take(rows));
+        self.nulls.append_n_nulls(rows);
+    }
+
+    /// The same rows as `U`, with room for as many rows as `self` had.
+    fn widened<U>(self, widen: impl FnMut(T) -> U) -> Run<U> {
+        let mut values = Vec::with_capacity(self.values.capacity());
+        values.extend(self.values.into_iter().map(widen));
+        Run {
+            values,
+            nulls: self.nulls,
+        }
+    }
+
+    /// `self` followed by `tail`.
+    fn extend(&mut self, mut tail: Run<T>) {
+        self.values.append(&mut tail.values);
+        let rows = tail.nulls.len();
+        match tail.nulls.finish() {
+            Some(nulls) => self.nulls.append_buffer(&nulls),
+            None => self.nulls.append_n_non_nulls(rows),
+        }
+    }
+}
+
+impl<T: ArrowNativeType> Run<T> {
+    fn into_array<A: ArrowPrimitiveType<Native = T>>(mut self) -> PrimitiveArray<A> {
+        PrimitiveArray::new(ScalarBuffer::from(self.values), self.nulls.finish())
+    }
+}
+
+/// The values of a column, or of a run of its rows. A `String` column has none here: it
+/// is made of the cells as they are ([`CellColumn::into_strings`]).
 pub(crate) enum Values {
-    Boolean(Vec<Option<bool>>),
-    Byte(Vec<Option<i8>>),
-    Short(Vec<Option<i16>>),
-    Int(Vec<Option<i32>>),
-    Long(Vec<Option<i64>>),
-    Float(Vec<Option<f32>>),
-    Double(Vec<Option<f64>>),
-    DateTime(Vec<Option<DateTime>>),
-    Char(Vec<Option<u16>>),
-    String(Vec<Option<String>>),
+    Boolean(Run<bool>),
+    Byte(Run<i8>),
+    Short(Run<i16>),
+    Int(Run<i32>),
+    Long(Run<i64>),
+    Float(Run<f32>),
+    Double(Run<f64>),
+    /// Nanoseconds since the epoch, and the zone of the first cell that is a time in a
+    /// zone with rules, which this crate cannot read yet: the column is refused when it
+    /// ends up a date-time column, and not otherwise.
+    DateTime(Run<i64>, Option<String>),
+    Char(Run<u16>),
+    String,
 }
 
 impl Values {
-    pub(crate) fn column_type(&self) -> ColumnType {
+    /// No values yet, of the type of `parser`, with room for `rows` rows.
+    fn empty(parser: Parser, rows: usize) -> Values {
+        match parser {
+            Parser::Boolean => Values::Boolean(Run::with_capacity(rows)),
+            Parser::Byte => Values::Byte(Run::with_capacity(rows)),
+            Parser::Short => Values::Short(Run::with_capacity(rows)),
+            Parser::Int => Values::Int(Run::with_capacity(rows)),
+            Parser::Long => Values::Long(Run::with_capacity(rows)),
+            Parser::Float => Values::Float(Run::with_capacity(rows)),
+            Parser::Double => Values::Double(Run::with_capacity(rows)),
+            Parser::DateTime => Values::DateTime(Run::with_capacity(rows), None),
+            Parser::Char => Values::Char(Run::with_capacity(rows)),
+            Parser::String => Values::String,
+        }
+    }
+
+    fn column_type(&self) -> ColumnType {
         match self {
             Values::Boolean(_) => ColumnType::Boolean,
             Values::Byte(_) => ColumnType::Byte,
@@ -93,57 +167,63 @@ impl Values {
             Values::Long(_) => ColumnType::Long,
             Values::Float(_) => ColumnType::Float,
             Values::Double(_) => ColumnType::Double,
-            Values::DateTime(_) => ColumnType::Instant,
+            Values::DateTime(..) => ColumnType::Instant,
             Values::Char(_) => ColumnType::Char,
-            Values::String(_) => ColumnType::String,
+            Values::String => ColumnType::String,
         }
     }
 
-    /// The values as the Arrow array of their column type.
-    pub(crate) fn into_array(self) -> Result<ArrayRef, CsvError> {
+    /// The values as the Arrow array of their column type; `cells` are those of a
+    /// `String` column.
+    fn into_array(self, cells: CellColumn) -> Result<ArrayRef, CsvError> {
         Ok(match self {
-            Values::Boolean(values) => Arc::new(BooleanArray::from(values)),
-            Values::Byte(values) => Arc::new(Int8Array::from(values)),
-            Values::Short(values) => Arc::new(Int16Array::from(values)),
-            Values::Int(values) => Arc::new(Int32Array::from(values)),
-            Values::Long(values) => Arc::new(Int64Array::from(values)),
-            Values::Float(values) => Arc::new(Float32Array::from(values)),
-            Values::Double(values) => Arc::new(Float64Array::from(values)),
-            Values::Char(values) => Arc::new(UInt16Array::from(values)),
-            Values::String(values) => Arc::new(StringArray::from(values)),
-            Values::DateTime(values) => {
-                let mut nanos = Vec::with_capacity(values.len());
-                for value in values {
-                    nanos.push(match value {
-                        None => None,
-                        Some(DateTime::Nanos(value)) => Some(value),
-                        Some(DateTime::Region(zone)) => {
-                            return Err(not_ported(
-                                "io.deephaven.csv.DeephavenTimeZoneParser#tryParse",
-                                format_args!("a date-time in the time zone {zone}"),
-                            ))
-                        }
-                    });
-                }
-                Arc::new(TimestampNanosecondArray::from(nanos).with_timezone("UTC"))
+            Values::Boolean(mut run) => {
+                let values = BooleanBuffer::collect_bool(run.values.len(), |row| run.values[row]);
+                Arc::new(BooleanArray::new(values, run.nulls.finish()))
             }
+            Values::Byte(run) => Arc::new(run.into_array::<Int8Type>()),
+            Values::Short(run) => Arc::new(run.into_array::<Int16Type>()),
+            Values::Int(run) => Arc::new(run.into_array::<Int32Type>()),
+            Values::Long(run) => Arc::new(run.into_array::<Int64Type>()),
+            Values::Float(run) => Arc::new(run.into_array::<Float32Type>()),
+            Values::Double(run) => Arc::new(run.into_array::<Float64Type>()),
+            Values::Char(run) => Arc::new(run.into_array::<UInt16Type>()),
+            Values::String => Arc::new(cells.into_strings()?),
+            Values::DateTime(_, Some(zone)) => {
+                return Err(not_ported(
+                    "io.deephaven.csv.DeephavenTimeZoneParser#tryParse",
+                    format_args!("a date-time in the time zone {zone}"),
+                ))
+            }
+            Values::DateTime(run, None) => Arc::new(
+                run.into_array::<TimestampNanosecondType>()
+                    .with_timezone("UTC"),
+            ),
         })
     }
 
-    /// `self` followed by `other`, which is of the same type.
-    fn followed_by(self, other: Values) -> Values {
-        macro_rules! join {
-            ($($variant:ident),*) => {
-                match (self, other) {
-                    $((Values::$variant(mut head), Values::$variant(tail)) => {
-                        head.extend(tail);
-                        Values::$variant(head)
-                    })*
-                    _ => unreachable!("two runs of one parser have one type"),
+    /// `self` followed by `tail`, which is of the same type.
+    fn followed_by(mut self, tail: Values) -> Values {
+        match (&mut self, tail) {
+            (Values::Boolean(head), Values::Boolean(tail)) => head.extend(tail),
+            (Values::Byte(head), Values::Byte(tail)) => head.extend(tail),
+            (Values::Short(head), Values::Short(tail)) => head.extend(tail),
+            (Values::Int(head), Values::Int(tail)) => head.extend(tail),
+            (Values::Long(head), Values::Long(tail)) => head.extend(tail),
+            (Values::Float(head), Values::Float(tail)) => head.extend(tail),
+            (Values::Double(head), Values::Double(tail)) => head.extend(tail),
+            (Values::Char(head), Values::Char(tail)) => head.extend(tail),
+            (Values::DateTime(head, zone), Values::DateTime(tail, tail_zone)) => {
+                head.extend(tail);
+                // the first such cell in row order
+                if zone.is_none() {
+                    *zone = tail_zone;
                 }
-            };
+            }
+            (Values::String, Values::String) => {}
+            _ => unreachable!("two runs of one parser have one type"),
         }
-        join!(Boolean, Byte, Short, Int, Long, Float, Double, DateTime, Char, String)
+        self
     }
 }
 
@@ -157,152 +237,134 @@ struct Column<'a> {
     width_one: bool,
 }
 
+/// A parser of the cells of one type: the value of a cell with text, or `None` when the
+/// parser does not take it. The flag is [`Column::width_one`].
+trait ReadCell<T>: FnMut(&[u8], &mut bool) -> Result<Option<T>, CsvError> {}
+
+impl<T, F: FnMut(&[u8], &mut bool) -> Result<Option<T>, CsvError>> ReadCell<T> for F {}
+
+// a number, a date-time or a string longer than one byte rules out `char`
+fn wide(cell: &[u8], width_one: &mut bool) {
+    if cell.len() > 1 {
+        *width_one = false;
+    }
+}
+
+fn integer<T: TryFrom<i64> + PartialEq>(null: T) -> impl ReadCell<T> {
+    move |cell, width_one| {
+        let value = tokens::parse_long(cell).and_then(|value| T::try_from(value).ok());
+        let value = value.filter(|value| *value != null);
+        if value.is_some() {
+            wide(cell, width_one);
+        }
+        Ok(value)
+    }
+}
+
+fn double() -> impl ReadCell<f64> {
+    |cell, width_one| {
+        let value = tokens::parse_double(cell)?.filter(|value| *value != -f64::MAX);
+        if value.is_some() {
+            wide(cell, width_one);
+        }
+        Ok(value)
+    }
+}
+
 impl Column<'_> {
-    /// Reads rows `begin..end` as `T`, stopping at the first cell `read` does not take.
-    /// Gives the values and the row it stopped at, which is `end` when it took them all.
-    fn run_of<T>(
+    /// Reads rows `begin..end` as `T` onto the end of `run`, stopping at the first cell
+    /// `read` does not take. Gives the row it stopped at, which is `end` when it took them
+    /// all.
+    fn run_of<T: Default>(
         &mut self,
+        run: &mut Run<T>,
         begin: usize,
         end: usize,
-        mut read: impl FnMut(&[u8], &mut bool) -> Result<Option<T>, CsvError>,
-    ) -> Result<(Vec<Option<T>>, usize), CsvError> {
-        let mut values = Vec::new();
-        let mut row = begin;
-        while row < end {
+        mut read: impl ReadCell<T>,
+    ) -> Result<usize, CsvError> {
+        for row in begin..end {
             let cell = self.cells.get(row);
             if cell.is_empty() {
-                values.push(None);
+                run.push_nulls(1);
             } else {
                 match read(cell, &mut self.width_one)? {
-                    Some(value) => values.push(Some(value)),
-                    None => break,
+                    Some(value) => run.push(value),
+                    None => return Ok(row),
                 }
             }
-            row += 1;
         }
-        Ok((values, row))
+        Ok(end)
     }
 
-    /// Reads rows `begin..end` with `parser`, as [`Column::run_of`].
+    /// Reads rows `begin..end` onto the end of `values` with the parser of their type, as
+    /// [`Column::run_of`].
     ///
     /// Behavior: `io.deephaven.csv.parsers.Parser#tryParse` of each parser, with the
     /// reserved values of `io.deephaven.csv.CsvTools#makeMySinkFactory`: the null of each
     /// primitive type is not a value a cell can have
-    fn run(
-        &mut self,
-        parser: Parser,
-        begin: usize,
-        end: usize,
-    ) -> Result<(Values, usize), CsvError> {
-        // a number, a date-time or a string longer than one byte rules out `char`
-        fn wide(cell: &[u8], width_one: &mut bool) {
-            if cell.len() > 1 {
-                *width_one = false;
-            }
-        }
-        fn integer<T: TryFrom<i64> + PartialEq>(
-            null: T,
-        ) -> impl FnMut(&[u8], &mut bool) -> Result<Option<T>, CsvError> {
-            move |cell, width_one| {
-                let value = tokens::parse_long(cell).and_then(|value| T::try_from(value).ok());
-                let value = value.filter(|value| *value != null);
+    fn run(&mut self, values: &mut Values, begin: usize, end: usize) -> Result<usize, CsvError> {
+        match values {
+            Values::Byte(run) => self.run_of(run, begin, end, integer(i8::MIN)),
+            Values::Short(run) => self.run_of(run, begin, end, integer(i16::MIN)),
+            Values::Int(run) => self.run_of(run, begin, end, integer(i32::MIN)),
+            Values::Long(run) => self.run_of(run, begin, end, integer(i64::MIN)),
+            Values::Double(run) => self.run_of(run, begin, end, double()),
+            Values::Float(run) => self.run_of(run, begin, end, |cell, width_one| {
+                // Behavior: `io.deephaven.csv.tokenization.RangeTests#isInRangeForFloat`
+                let in_range =
+                    |value: &f64| !value.is_finite() || value.abs() <= f64::from(f32::MAX);
+                let value = tokens::parse_double(cell)?
+                    .filter(in_range)
+                    .filter(|value| *value != f64::from(-f32::MAX));
                 if value.is_some() {
                     wide(cell, width_one);
                 }
-                Ok(value)
-            }
-        }
-        Ok(match parser {
-            Parser::Byte => {
-                let (values, stop) = self.run_of(begin, end, integer(i8::MIN))?;
-                (Values::Byte(values), stop)
-            }
-            Parser::Short => {
-                let (values, stop) = self.run_of(begin, end, integer(i16::MIN))?;
-                (Values::Short(values), stop)
-            }
-            Parser::Int => {
-                let (values, stop) = self.run_of(begin, end, integer(i32::MIN))?;
-                (Values::Int(values), stop)
-            }
-            Parser::Long => {
-                let (values, stop) = self.run_of(begin, end, integer(i64::MIN))?;
-                (Values::Long(values), stop)
-            }
-            Parser::Double => {
-                let (values, stop) = self.run_of(begin, end, |cell, width_one| {
-                    let value = tokens::parse_double(cell)?.filter(|value| *value != -f64::MAX);
-                    if value.is_some() {
-                        wide(cell, width_one);
-                    }
-                    Ok(value)
-                })?;
-                (Values::Double(values), stop)
-            }
-            Parser::Float => {
-                let (values, stop) = self.run_of(begin, end, |cell, width_one| {
-                    // Behavior: `io.deephaven.csv.tokenization.RangeTests#isInRangeForFloat`
-                    let in_range =
-                        |value: &f64| !value.is_finite() || value.abs() <= f64::from(f32::MAX);
-                    let value = tokens::parse_double(cell)?
-                        .filter(in_range)
-                        .filter(|value| *value != f64::from(-f32::MAX));
-                    if value.is_some() {
-                        wide(cell, width_one);
-                    }
-                    Ok(value.map(|value| value as f32))
-                })?;
-                (Values::Float(values), stop)
-            }
-            Parser::Boolean => {
-                let (values, stop) = self.run_of(begin, end, |cell, width_one| {
-                    let value = tokens::parse_boolean(cell);
-                    if value.is_some() {
-                        *width_one = false;
-                    }
-                    Ok(value)
-                })?;
-                (Values::Boolean(values), stop)
-            }
-            Parser::DateTime => {
-                let (values, stop) = self.run_of(begin, end, |cell, width_one| {
-                    let value = tokens::parse_date_time(cell)?;
-                    let value = value.filter(|value| *value != DateTime::Nanos(i64::MIN));
-                    if value.is_some() {
-                        wide(cell, width_one);
-                    }
-                    Ok(value)
-                })?;
-                (Values::DateTime(values), stop)
-            }
-            Parser::Char => {
-                if !self.width_one {
-                    return Ok((Values::Char(Vec::new()), begin));
+                Ok(value.map(|value| value as f32))
+            }),
+            Values::Boolean(run) => self.run_of(run, begin, end, |cell, width_one| {
+                let value = tokens::parse_boolean(cell);
+                if value.is_some() {
+                    *width_one = false;
                 }
-                let (values, stop) = self.run_of(begin, end, |cell, width_one| {
+                Ok(value)
+            }),
+            Values::DateTime(run, zone) => self.run_of(run, begin, end, |cell, width_one| {
+                let value = match tokens::parse_date_time(cell)? {
+                    None | Some(DateTime::Nanos(i64::MIN)) => return Ok(None),
+                    Some(DateTime::Nanos(nanos)) => nanos,
+                    Some(DateTime::Region(region)) => {
+                        zone.get_or_insert(region);
+                        0
+                    }
+                };
+                wide(cell, width_one);
+                Ok(Some(value))
+            }),
+            Values::Char(run) => {
+                if !self.width_one {
+                    return Ok(begin);
+                }
+                self.run_of(run, begin, end, |cell, width_one| {
                     let Some(value) = tokens::parse_char(cell) else {
                         *width_one = false;
                         return Ok(None);
                     };
                     Ok((value != u16::MAX).then_some(value))
-                })?;
-                (Values::Char(values), stop)
+                })
             }
-            Parser::String => {
-                let (values, stop) = self.run_of(begin, end, |cell, _| {
-                    Ok(Some(String::from_utf8_lossy(cell).into_owned()))
-                })?;
-                (Values::String(values), stop)
-            }
-        })
+            // every cell is a string
+            Values::String => Ok(end),
+        }
     }
 
     /// The whole column read with `parser`, which is the last one there is to try.
     ///
     /// Behavior: `io.deephaven.csv.reading.ParseDenseStorageToColumn.OnePhaseParser#onePhaseParse`
     fn one_phase(&mut self, parser: Parser) -> Result<Values, CsvError> {
-        let (values, stop) = self.run(parser, 0, self.cells.len())?;
-        if stop < self.cells.len() {
+        let end = self.cells.len();
+        let mut values = Values::empty(parser, end);
+        let stop = self.run(&mut values, 0, end)?;
+        if stop < end {
             return Err(CsvError::Invalid(format!(
                 "Parsing failed on input, with nothing left to fall back to. Parser {} \
                  successfully parsed {stop} items before failure.",
@@ -312,57 +374,31 @@ impl Column<'_> {
         Ok(values)
     }
 
-    /// The numeric family, from the first cell with text at row `first`.
+    /// The numeric family, from the first cell with text at row `first`. The values read
+    /// so far are widened in place when a cell needs a wider type.
     ///
     /// Behavior: `io.deephaven.csv.reading.ParseDenseStorageToColumn#parseNumerics` and
     /// `#unifyNumericResults`
     fn numerics(&mut self, first: usize) -> Result<Values, CsvError> {
         let end = self.cells.len();
-        let (ints, stop) = self.run_of_ints(first, end)?;
+        let mut ints = Run::with_capacity(end);
+        ints.push_nulls(first);
+        let stop = self.run_of(&mut ints, first, end, integer(i32::MIN))?;
         if stop == end {
-            let nulls = std::iter::repeat_n(None, first);
-            return Ok(Values::Int(nulls.chain(ints).collect()));
+            return Ok(Values::Int(ints));
         }
-        let (longs, stop) = self.run_of_longs(stop, end)?;
+        let mut longs = ints.widened(i64::from);
+        let stop = self.run_of(&mut longs, stop, end, integer(i64::MIN))?;
         if stop == end {
-            let nulls = std::iter::repeat_n(None, first);
-            let ints = ints.into_iter().map(|v| v.map(i64::from));
-            return Ok(Values::Long(nulls.chain(ints).chain(longs).collect()));
+            return Ok(Values::Long(longs));
         }
-        let (Values::Double(doubles), stop) = self.run(Parser::Double, stop, end)? else {
-            unreachable!("the double parser gives doubles")
-        };
+        // Behavior: `io.deephaven.csv.reading.TypeConverter#copyLongToDouble`, a cast
+        let mut doubles = longs.widened(|value| value as f64);
+        let stop = self.run_of(&mut doubles, stop, end, double())?;
         if stop == end {
-            let nulls = std::iter::repeat_n(None, first);
-            let ints = ints.into_iter().map(|v| v.map(f64::from));
-            // Behavior: `io.deephaven.csv.reading.TypeConverter#copyLongToDouble`, a cast
-            let longs = longs.into_iter().map(|v| v.map(|v| v as f64));
-            let values = nulls.chain(ints).chain(longs).chain(doubles).collect();
-            return Ok(Values::Double(values));
+            return Ok(Values::Double(doubles));
         }
         self.others(None, stop)
-    }
-
-    fn run_of_ints(
-        &mut self,
-        begin: usize,
-        end: usize,
-    ) -> Result<(Vec<Option<i32>>, usize), CsvError> {
-        match self.run(Parser::Int, begin, end)? {
-            (Values::Int(values), stop) => Ok((values, stop)),
-            _ => unreachable!("the int parser gives ints"),
-        }
-    }
-
-    fn run_of_longs(
-        &mut self,
-        begin: usize,
-        end: usize,
-    ) -> Result<(Vec<Option<i64>>, usize), CsvError> {
-        match self.run(Parser::Long, begin, end)? {
-            (Values::Long(values), stop) => Ok((values, stop)),
-            _ => unreachable!("the long parser gives longs"),
-        }
     }
 
     /// What is left when the column is not numeric: `first`, the parser the first cell
@@ -375,7 +411,8 @@ impl Column<'_> {
         let end = self.cells.len();
         let mut begin = from;
         for parser in first.into_iter().chain([Parser::Char]) {
-            let (tail, stop) = self.run(parser, begin, end)?;
+            let mut tail = Values::empty(parser, end - begin);
+            let stop = self.run(&mut tail, begin, end)?;
             if stop < end {
                 begin = stop;
                 continue;
@@ -385,7 +422,8 @@ impl Column<'_> {
             }
             // the rows before the parser took over: nulls, or cells that a parser tried
             // earlier took and that this one takes as well
-            let (head, stop) = self.run(parser, 0, begin)?;
+            let mut head = Values::empty(parser, end);
+            let stop = self.run(&mut head, 0, begin)?;
             if stop < begin {
                 return Err(CsvError::Invalid(format!(
                     "Logic error: second parser phase failed on input. Parser was: {}",
@@ -398,15 +436,22 @@ impl Column<'_> {
     }
 }
 
-/// The type and values of a column from its cells: read with `parser`, or inferred.
+/// The type and values of a column from its cells: read with `parser`, or inferred. The
+/// cells are consumed: a `String` column is made of them.
 ///
 /// Behavior: `io.deephaven.csv.reading.ParseDenseStorageToColumn#doit` with the parsers
 /// `io.deephaven.csv.parsers.Parsers#DEFAULT` when none is named, and `Parsers#STRING` for
 /// a column without a value
-pub(crate) fn column_values(
-    cells: &CellColumn,
+pub(crate) fn column_array(
+    cells: CellColumn,
     parser: Option<Parser>,
-) -> Result<Values, CsvError> {
+) -> Result<(ColumnType, ArrayRef), CsvError> {
+    let values = column_values(&cells, parser)?;
+    let column_type = values.column_type();
+    Ok((column_type, values.into_array(cells)?))
+}
+
+fn column_values(cells: &CellColumn, parser: Option<Parser>) -> Result<Values, CsvError> {
     let mut column = Column {
         cells,
         width_one: true,

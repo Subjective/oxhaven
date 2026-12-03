@@ -16,13 +16,14 @@ mod zones;
 #[cfg(test)]
 mod tests;
 
+use oxhaven_column::parallel::map_pieces;
 use oxhaven_column::FlatSource;
 use oxhaven_contracts::rowset::RowSet;
 use oxhaven_contracts::schema::{ColumnDefinition, TableDefinition};
 use oxhaven_contracts::table::{ColumnSource, TableFailure};
 use oxhaven_engine::table::{QueryTable, TableSpec};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 pub use infer::Parser;
 pub use names::is_reserved;
@@ -210,7 +211,10 @@ pub fn read(path: &str, options: &ReadOptions) -> Result<Arc<QueryTable>, CsvErr
     options.check()?;
     let file = file_of(path)?;
     let input = std::fs::read(file).map_err(|error| CsvError::Io(format!("{file}: {error}")))?;
-    read_bytes(&input, options)
+    let cells = cells_of(&input, options)?;
+    // the cells hold all the table needs of the file
+    drop(input);
+    table_of(cells, options)
 }
 
 /// As [`read`], of the content of a file.
@@ -218,6 +222,10 @@ pub fn read(path: &str, options: &ReadOptions) -> Result<Arc<QueryTable>, CsvErr
 /// Behavior: `io.deephaven.csv.CsvTools#readCsv(InputStream, CsvSpecs)`
 pub fn read_bytes(input: &[u8], options: &ReadOptions) -> Result<Arc<QueryTable>, CsvError> {
     options.check()?;
+    table_of(cells_of(input, options)?, options)
+}
+
+fn cells_of(input: &[u8], options: &ReadOptions) -> Result<cells::Cells, CsvError> {
     if std::str::from_utf8(input).is_err() {
         // Java reads the bytes: a malformed sequence is U+FFFD in a string, and a byte
         // `0xFF` is an escape character, because that is its marker for having none
@@ -226,24 +234,43 @@ pub fn read_bytes(input: &[u8], options: &ReadOptions) -> Result<Arc<QueryTable>
             "a file that is not UTF-8",
         ));
     }
-    let cells = cells::read_cells(input, options)?;
+    cells::read_cells(input, options)
+}
+
+/// The table of the cells of a file. The columns are typed on several threads, each
+/// column's cells freed as soon as its values are made; the error, if any, is that of the
+/// first column that has one, as when they are typed one after the other.
+fn table_of(cells: cells::Cells, options: &ReadOptions) -> Result<Arc<QueryTable>, CsvError> {
     // a caller's type goes with the name as the caller wrote it
     let parser_of = |header: &str| {
         let named = |column: &&ColumnSpec| column.name == header;
         options.columns.iter().find(named).map(|c| c.parser)
     };
     let names = names::legalize(&cells.headers)?;
+    let parsers: Vec<Option<Parser>> = cells.headers.iter().map(|h| parser_of(h)).collect();
+    let pending: Vec<Mutex<Option<cells::CellColumn>>> = cells
+        .columns
+        .into_iter()
+        .map(|c| Mutex::new(Some(c)))
+        .collect();
     let invalid = |error: &dyn fmt::Display| CsvError::Invalid(error.to_string());
+    let typed = map_pieces(pending.len(), |index| {
+        let column = pending[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .expect("each column is typed once");
+        let (column_type, array) = infer::column_array(column, parsers[index])?;
+        let source = FlatSource::new(column_type.clone(), array);
+        let source = source.map_err(|failure| invalid(&failure.message))?;
+        Ok::<_, CsvError>((column_type, Arc::new(source) as Arc<dyn ColumnSource>))
+    });
     let mut definitions = Vec::with_capacity(names.len());
-    let mut columns: Vec<Arc<dyn ColumnSource>> = Vec::with_capacity(names.len());
-    for ((header, name), column) in cells.headers.iter().zip(names).zip(&cells.columns) {
-        let values = infer::column_values(column, parser_of(header))?;
-        let column_type = values.column_type();
-        definitions.push(ColumnDefinition::new(name, column_type.clone()));
-        let source = FlatSource::new(column_type, values.into_array()?);
-        columns.push(Arc::new(
-            source.map_err(|failure| invalid(&failure.message))?,
-        ));
+    let mut columns = Vec::with_capacity(names.len());
+    for (name, column) in names.into_iter().zip(typed) {
+        let (column_type, source) = column?;
+        definitions.push(ColumnDefinition::new(name, column_type));
+        columns.push(source);
     }
     // A file whose only header is empty has rows and no column. The table has the row keys
     // `0..size` and is not marked flat, as Java's is not.

@@ -4,7 +4,12 @@
 //! is the row logic: which row holds the headers, which rows are skipped, and what a row
 //! with too few or too many cells does.
 
-use crate::{CsvError, ReadOptions};
+use std::borrow::Cow;
+
+use arrow::array::StringArray;
+use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+
+use crate::{not_ported, CsvError, ReadOptions};
 
 fn is_space_or_tab(byte: u8) -> bool {
     byte == b' ' || byte == b'\t'
@@ -29,9 +34,10 @@ pub(crate) fn trim_spaces_and_tabs(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// One cell and what followed it.
-struct Cell {
-    text: Vec<u8>,
+/// One cell and what followed it. The text is borrowed from the input unless a doubled
+/// quote in it had to be taken out.
+struct Cell<'a> {
+    text: Cow<'a, [u8]>,
     last_in_row: bool,
     end_of_input: bool,
 }
@@ -51,9 +57,9 @@ struct Grabber<'a> {
     physical_row: usize,
 }
 
-impl Grabber<'_> {
+impl<'a> Grabber<'a> {
     /// Behavior: `DelimitedCellGrabber#grabNext`
-    fn grab_next(&mut self) -> Result<Cell, CsvError> {
+    fn grab_next(&mut self) -> Result<Cell<'a>, CsvError> {
         if self.ignore_surrounding_spaces {
             // a delimiter that is a space or a tab is not skipped
             while let Some(&byte) = self.input.get(self.offset) {
@@ -67,18 +73,22 @@ impl Grabber<'_> {
             self.offset += 1;
             let mut cell = self.quoted()?;
             if self.trim {
-                cell.text = trim_spaces_and_tabs(&cell.text).to_vec();
+                cell.text = match cell.text {
+                    Cow::Borrowed(text) => Cow::Borrowed(trim_spaces_and_tabs(text)),
+                    Cow::Owned(text) => Cow::Owned(trim_spaces_and_tabs(&text).to_vec()),
+                };
             }
             Ok(cell)
         } else {
+            let input = self.input;
             let start = self.offset;
             let (end, last_in_row, end_of_input) = self.finish_field();
-            let mut text = &self.input[start..end];
+            let mut text = &input[start..end];
             if self.ignore_surrounding_spaces {
                 text = trim_spaces_and_tabs(text);
             }
             Ok(Cell {
-                text: text.to_vec(),
+                text: Cow::Borrowed(text),
                 last_in_row,
                 end_of_input,
             })
@@ -90,8 +100,11 @@ impl Grabber<'_> {
     /// to the end of the cell.
     ///
     /// Behavior: `DelimitedCellGrabber#processQuotedMode`
-    fn quoted(&mut self) -> Result<Cell, CsvError> {
-        let mut text = Vec::new();
+    fn quoted(&mut self) -> Result<Cell<'a>, CsvError> {
+        let input = self.input;
+        // the text before the last doubled quote, with its quotes made single; none while
+        // the cell has no doubled quote, which is then a slice of the input
+        let mut unquoted: Option<Vec<u8>> = None;
         let mut start = self.offset;
         let mut after_carriage_return = false;
         loop {
@@ -120,11 +133,19 @@ impl Grabber<'_> {
                 break;
             }
             // a doubled quote: keep the first and skip the second
-            text.extend_from_slice(&self.input[start..self.offset]);
+            let text = unquoted.get_or_insert_with(Vec::new);
+            text.extend_from_slice(&input[start..self.offset]);
             self.offset += 1;
             start = self.offset;
         }
-        text.extend_from_slice(&self.input[start..self.offset - 1]);
+        let last = &input[start..self.offset - 1];
+        let text = match unquoted {
+            None => Cow::Borrowed(last),
+            Some(mut text) => {
+                text.extend_from_slice(last);
+                Cow::Owned(text)
+            }
+        };
         let rest = self.offset;
         let (end, last_in_row, end_of_input) = self.finish_field();
         if !self.input[rest..end].iter().copied().all(is_space_or_tab) {
@@ -171,7 +192,7 @@ impl Grabber<'_> {
     /// The cells of the next row, or `None` at the end of the input.
     ///
     /// Behavior: `io.deephaven.csv.reading.headers.DelimitedHeaderFinder#tryReadOneRow`
-    fn try_read_one_row(&mut self) -> Result<Option<Vec<Vec<u8>>>, CsvError> {
+    fn try_read_one_row(&mut self) -> Result<Option<Vec<Cow<'a, [u8]>>>, CsvError> {
         let mut cells = Vec::new();
         loop {
             let cell = self.grab_next()?;
@@ -186,26 +207,104 @@ impl Grabber<'_> {
     }
 }
 
-/// The cells of one column, in row order.
-#[derive(Default)]
+/// The cells of one column, in row order: their text one after the other, and where each
+/// cell ends. That is the layout of an Arrow string column, which a `String` column is
+/// made of without a copy.
 pub(crate) struct CellColumn {
     bytes: Vec<u8>,
-    ends: Vec<usize>,
+    ends: Ends,
+}
+
+/// Where the cells of a column end, after a leading 0: the offsets of an Arrow string
+/// column while the text fits them, and wider beyond.
+enum Ends {
+    Narrow(Vec<i32>),
+    Wide(Vec<usize>),
+}
+
+impl Default for CellColumn {
+    fn default() -> Self {
+        CellColumn {
+            bytes: Vec::new(),
+            ends: Ends::Narrow(vec![0]),
+        }
+    }
 }
 
 impl CellColumn {
     fn push(&mut self, cell: &[u8]) {
         self.bytes.extend_from_slice(cell);
-        self.ends.push(self.bytes.len());
+        let end = self.bytes.len();
+        match &mut self.ends {
+            Ends::Narrow(ends) => match i32::try_from(end) {
+                Ok(end) => ends.push(end),
+                Err(_) => {
+                    let mut wide = Vec::with_capacity(ends.capacity());
+                    wide.extend(ends.iter().map(|&end| end as usize));
+                    wide.push(end);
+                    self.ends = Ends::Wide(wide);
+                }
+            },
+            Ends::Wide(ends) => ends.push(end),
+        }
+    }
+
+    /// Makes room for `cells` more cells of `bytes` bytes in all.
+    fn reserve(&mut self, cells: usize, bytes: usize) {
+        self.bytes.reserve(bytes);
+        match &mut self.ends {
+            Ends::Narrow(ends) => ends.reserve(cells),
+            Ends::Wide(ends) => ends.reserve(cells),
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.ends.len()
+        match &self.ends {
+            Ends::Narrow(ends) => ends.len() - 1,
+            Ends::Wide(ends) => ends.len() - 1,
+        }
     }
 
     pub(crate) fn get(&self, row: usize) -> &[u8] {
-        let start = if row == 0 { 0 } else { self.ends[row - 1] };
-        &self.bytes[start..self.ends[row]]
+        let (start, end) = match &self.ends {
+            // the offsets are not negative: they are lengths of `bytes`
+            Ends::Narrow(ends) => (ends[row] as usize, ends[row + 1] as usize),
+            Ends::Wide(ends) => (ends[row], ends[row + 1]),
+        };
+        &self.bytes[start..end]
+    }
+
+    /// The cells as a string column: an empty cell is null, and every other cell is its
+    /// text. The text and the offsets are the column's own memory, not copied.
+    ///
+    /// The cells are UTF-8: the input is, and a cell starts and ends next to an ASCII byte
+    /// or at an end of the input, and loses only ASCII bytes (blanks, quotes).
+    pub(crate) fn into_strings(self) -> Result<StringArray, CsvError> {
+        let Ends::Narrow(mut ends) = self.ends else {
+            // Java's column holds a Java string per cell and has no such limit
+            return Err(not_ported(
+                "io.deephaven.csv.sinks.Sink#write",
+                "a String column of more than 2 GiB of text",
+            ));
+        };
+        let rows = ends.len() - 1;
+        let valid = BooleanBuffer::collect_bool(rows, |row| ends[row + 1] > ends[row]);
+        let nulls = Some(NullBuffer::new(valid)).filter(|nulls| nulls.null_count() > 0);
+        ends.shrink_to_fit();
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(ends));
+        let mut bytes = self.bytes;
+        bytes.shrink_to_fit();
+        StringArray::try_new(offsets, Buffer::from_vec(bytes), nulls)
+            .map_err(|error| CsvError::Invalid(error.to_string()))
+    }
+
+    /// The same cells, with the ends a column has past 2 GiB of text.
+    #[cfg(test)]
+    pub(crate) fn widened(mut self) -> Self {
+        if let Ends::Narrow(ends) = &self.ends {
+            self.ends = Ends::Wide(ends.iter().map(|&end| end as usize).collect());
+        }
+        self
     }
 
     #[cfg(test)]
@@ -226,6 +325,9 @@ pub(crate) struct Cells {
     pub(crate) rows: usize,
 }
 
+/// The number of data rows read before the columns are given the room the rest will need.
+const SAMPLE_ROWS: usize = 1024;
+
 enum RowResult {
     EndOfInput,
     IgnoredEmptyRow,
@@ -239,7 +341,7 @@ struct RowAppender<'a, 'b> {
     grabber: Grabber<'a>,
     options: &'b ReadOptions,
     headers: &'b [String],
-    first_data_row: Option<Vec<Vec<u8>>>,
+    first_data_row: Option<Vec<Cow<'a, [u8]>>>,
     /// The number of cells a row has. One more than `columns` when the last header is
     /// empty: the last cell of each row is then required to be empty, and dropped.
     width: usize,
@@ -260,6 +362,27 @@ impl RowAppender<'_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Makes room in each column for the rows still to come, estimated from the first
+    /// `rows`, which began at `data_start` in the input, and the length of the input. The
+    /// guess saves the copies of growing each column step by step; it changes no cell.
+    fn reserve(&mut self, rows: usize, data_start: usize, remaining: i64) {
+        let read = self.grabber.offset - data_start;
+        let left = self.grabber.input.len() - self.grabber.offset;
+        if read == 0 {
+            return;
+        }
+        // a twentieth more than the guess, for rows longer than the first ones
+        let estimate = left as f64 / read as f64 * rows as f64 * 1.05;
+        // and no more rows than there are bytes left, or than are still to be read
+        let more = (estimate.ceil() as usize)
+            .min(left)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        for column in &mut self.columns {
+            let bytes = column.bytes.len() as f64 / rows as f64 * more as f64;
+            column.reserve(more, bytes.ceil() as usize);
+        }
     }
 
     /// Behavior: `ParseInputToDenseStorage#describeColumnHeader`
@@ -366,7 +489,7 @@ pub(crate) fn read_cells(input: &[u8], options: &ReadOptions) -> Result<Cells, C
             }
             skip -= 1;
         };
-        let text = |cell: Vec<u8>| String::from_utf8_lossy(&cell).into_owned();
+        let text = |cell: Cow<[u8]>| String::from_utf8_lossy(&cell).into_owned();
         headers = Some(row.into_iter().map(text).collect());
     }
     if !options.columns.is_empty() {
@@ -408,12 +531,18 @@ pub(crate) fn read_cells(input: &[u8], options: &ReadOptions) -> Result<Cells, C
         skip -= 1;
     }
     let mut rows = 0;
+    let data_start = appender.grabber.offset;
     // a line that is ignored for being empty still counts against the limit
     let mut remaining = options.num_rows;
     while remaining != 0 {
         match appender.process_next_row(true)? {
             RowResult::EndOfInput => break,
-            RowResult::Processed => rows += 1,
+            RowResult::Processed => {
+                rows += 1;
+                if rows == SAMPLE_ROWS {
+                    appender.reserve(rows, data_start, remaining - 1);
+                }
+            }
             RowResult::IgnoredEmptyRow => {}
         }
         remaining -= 1;

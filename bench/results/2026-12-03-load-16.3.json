@@ -1,0 +1,38 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "oxhaven",
+   "case": "read_csv",
+   "startup_s": 0.84,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.5,
+   "peak_mb": 296,
+   "after_mb": 141,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_csv",
+   "startup_s": 1.15,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.4,
+   "peak_mb": 278,
+   "after_mb": 143,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_csv",
+   "startup_s": 1.04,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.371,
+   "peak_mb": 294,
+   "after_mb": 139,
+   "rep": 2
+  }
+ ]
+}

@@ -3,17 +3,23 @@
 //! `tests/data/recorded.json` holds a few hundred CSV texts with the table Java 42.9 made
 //! of each, or the fact that it refused; `tests/data/record.py` records it.
 
-use arrow::array::{Array, AsArray};
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, AsArray, Float64Array, Int32Array, Int64Array, Int8Array, StringArray,
+    UInt16Array,
+};
 use arrow::datatypes::{
     Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, TimestampNanosecondType,
     UInt16Type,
 };
+use oxhaven_column::parallel::with_threads;
 use oxhaven_contracts::schema::ColumnType;
 use oxhaven_contracts::table::Table;
 use serde_json::Value;
 
 use crate::cells::CellColumn;
-use crate::infer::{column_values, Values};
+use crate::infer::column_array;
 use crate::tokens::{parse_date_time, parse_double, parse_long, DateTime};
 use crate::{read, read_bytes, write, ColumnSpec, CsvError, Parser, ReadOptions};
 
@@ -192,42 +198,60 @@ fn reads_what_java_reads() {
     );
 }
 
-fn values_of(cells: &[&str], parser: Option<Parser>) -> Result<Values, CsvError> {
-    column_values(&CellColumn::of(cells), parser)
+fn values_of(cells: &[&str], parser: Option<Parser>) -> Result<(ColumnType, ArrayRef), CsvError> {
+    column_array(CellColumn::of(cells), parser)
+}
+
+fn typed(column_type: ColumnType, array: impl Array + 'static) -> (ColumnType, ArrayRef) {
+    (column_type, Arc::new(array))
+}
+
+fn strings(values: &[Option<&str>]) -> (ColumnType, ArrayRef) {
+    typed(ColumnType::String, StringArray::from(values.to_vec()))
 }
 
 #[test]
 fn the_first_cell_with_text_chooses_the_family() {
-    let ints = |values: &[Option<i32>]| Values::Int(values.to_vec());
+    let ints = |values: &[Option<i32>]| typed(ColumnType::Int, Int32Array::from(values.to_vec()));
     assert_eq!(
         values_of(&["", "5", ""], None),
         Ok(ints(&[None, Some(5), None]))
     );
     // a null of the type is not a value of it
-    let widened = Values::Long(vec![Some(1), Some(-2_147_483_648)]);
+    let widened = typed(
+        ColumnType::Long,
+        Int64Array::from(vec![Some(1), Some(-2_147_483_648)]),
+    );
     assert_eq!(values_of(&["1", "-2147483648"], None), Ok(widened));
-    let doubles = Values::Double(vec![Some(1.0), Some(3e9), Some(1.5), None]);
+    let doubles = typed(
+        ColumnType::Double,
+        Float64Array::from(vec![Some(1.0), Some(3e9), Some(1.5), None]),
+    );
     assert_eq!(
         values_of(&["1", "3000000000", "1.5", ""], None),
         Ok(doubles)
     );
     // single digits can still be characters, longer numbers cannot
-    let chars = Values::Char(vec![Some(49), Some(120)]);
+    let chars = typed(
+        ColumnType::Char,
+        UInt16Array::from(vec![Some(49), Some(120)]),
+    );
     assert_eq!(values_of(&["1", "x"], None), Ok(chars));
-    let strings =
-        |values: &[&str]| Values::String(values.iter().map(|v| Some(v.to_string())).collect());
-    assert_eq!(values_of(&["12", "x"], None), Ok(strings(&["12", "x"])));
-    assert_eq!(values_of(&["true", "x"], None), Ok(strings(&["true", "x"])));
-    assert_eq!(values_of(&["x", "true"], None), Ok(strings(&["x", "true"])));
     assert_eq!(
-        values_of(&["", ""], None),
-        Ok(Values::String(vec![None, None]))
+        values_of(&["12", "x"], None),
+        Ok(strings(&[Some("12"), Some("x")]))
     );
-    assert_eq!(values_of(&[], None), Ok(Values::String(Vec::new())));
     assert_eq!(
-        values_of(&[], Some(Parser::Int)),
-        Ok(Values::Int(Vec::new()))
+        values_of(&["true", "x"], None),
+        Ok(strings(&[Some("true"), Some("x")]))
     );
+    assert_eq!(
+        values_of(&["x", "true"], None),
+        Ok(strings(&[Some("x"), Some("true")]))
+    );
+    assert_eq!(values_of(&["", ""], None), Ok(strings(&[None, None])));
+    assert_eq!(values_of(&[], None), Ok(strings(&[])));
+    assert_eq!(values_of(&[], Some(Parser::Int)), Ok(ints(&[])));
 }
 
 #[test]
@@ -241,7 +265,7 @@ fn a_named_type_takes_no_other_cell() {
     assert!(values_of(&["-128"], Some(Parser::Byte)).is_err());
     assert_eq!(
         values_of(&["-127"], Some(Parser::Byte)),
-        Ok(Values::Byte(vec![Some(-127)]))
+        Ok(typed(ColumnType::Byte, Int8Array::from(vec![Some(-127)])))
     );
 }
 
@@ -522,4 +546,110 @@ fn writes_a_table_without_rows_or_without_columns() {
     assert_eq!(no_columns.row_set().size(), 2);
     write(&*no_columns, written.path(), &[], "UTC").unwrap();
     assert_eq!(std::fs::read_to_string(written.path()).unwrap(), "\n");
+}
+
+#[test]
+fn a_run_read_again_keeps_its_nulls() {
+    let chars =
+        |values: &[Option<u16>]| typed(ColumnType::Char, UInt16Array::from(values.to_vec()));
+    // a column that starts numeric and ends up `char`: the rows before the `char` run are
+    // read again and go in front of it
+    assert_eq!(
+        values_of(&["", "1", "x", ""], None),
+        Ok(chars(&[None, Some(49), Some(120), None]))
+    );
+    assert_eq!(
+        values_of(&["1", "", "x"], None),
+        Ok(chars(&[Some(49), None, Some(120)]))
+    );
+}
+
+#[test]
+fn a_column_past_2_gib_of_text() {
+    // its cells end past what a string column's offsets can hold
+    let wide = |cells: &[&str]| column_array(CellColumn::of(cells).widened(), None);
+    let doubles = ["", "5", "3000000000", "1.5"];
+    assert_eq!(wide(&doubles), values_of(&doubles, None));
+    match wide(&["ab", "", "c"]) {
+        Err(CsvError::NotPorted { java, what }) => {
+            assert_eq!(java, "io.deephaven.csv.sinks.Sink#write");
+            assert_eq!(what, "a String column of more than 2 GiB of text");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// A file of more rows than are read before the columns are given room for the rest, with
+/// rows that get longer, a column widened late, empty cells and quoted cells.
+#[test]
+fn a_long_file_on_several_threads() {
+    const ROWS: usize = 5000;
+    let mut text = String::from("A,B,S,Q\n");
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let mut s = Vec::new();
+    let mut q = Vec::new();
+    for row in 0..ROWS {
+        let int = (row % 7 != 3).then_some(row as i32);
+        let (double_text, double) = match row {
+            4000 => ("3000000000".to_string(), Some(3e9)),
+            4500 => ("1.5".to_string(), Some(1.5)),
+            _ if row % 11 == 5 => (String::new(), None),
+            _ => (row.to_string(), Some(row as f64)),
+        };
+        let string = (row % 5 != 0).then(|| "s".repeat(1 + row / 500) + &row.to_string());
+        let quoted = format!("a\"b{row}");
+        text += &format!(
+            "{}, {double_text} ,{},\"{}\"\n",
+            int.map(|v| v.to_string()).unwrap_or_default(),
+            string.clone().unwrap_or_default(),
+            quoted.replace('"', "\"\""),
+        );
+        a.push(int);
+        b.push(double);
+        s.push(string);
+        q.push(Some(quoted));
+    }
+    let expected: [(ColumnType, ArrayRef); 4] = [
+        (ColumnType::Int, Arc::new(Int32Array::from(a))),
+        (ColumnType::Double, Arc::new(Float64Array::from(b))),
+        (ColumnType::String, Arc::new(StringArray::from(s))),
+        (ColumnType::String, Arc::new(StringArray::from(q))),
+    ];
+    for threads in [1, 4] {
+        let read = || read_bytes(text.as_bytes(), &ReadOptions::default());
+        let table = with_threads(threads, read).unwrap();
+        let rows = table.row_set();
+        assert_eq!(rows.size(), ROWS as u64);
+        let definition = table.definition();
+        for (index, (column_type, values)) in expected.iter().enumerate() {
+            assert_eq!(&definition.columns()[index].column_type, column_type);
+            let read = table.column(index).chunk(&rows).unwrap();
+            assert_eq!(&read, values, "column {index} on {threads} threads");
+        }
+    }
+}
+
+#[test]
+fn the_error_is_that_of_the_first_column_with_one() {
+    let mut options = ReadOptions::default();
+    for name in ["A", "B", "C"] {
+        options.columns.push(ColumnSpec {
+            name: name.to_string(),
+            parser: Parser::Int,
+        });
+    }
+    // B fails at its second cell and C at its first
+    let text = "A,B,C\n1,2,z\n1,x,3\n";
+    for threads in [1, 4] {
+        let read = || read_bytes(text.as_bytes(), &options);
+        let Err(error) = with_threads(threads, read) else {
+            panic!("read on {threads} threads");
+        };
+        assert_eq!(
+            error.to_string(),
+            "Parsing failed on input, with nothing left to fall back to. Parser \
+             io.deephaven.csv.parsers.IntParser successfully parsed 1 items before failure."
+        );
+    }
 }

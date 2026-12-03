@@ -74,3 +74,26 @@ asks both, once a second, to return what is free (`release_freed_memory` in `mai
 
 Times and peaks did not change beyond the run-to-run noise. Dropping the CSV table afterwards
 brings the server back to 71 MB.
+
+## After 16.3: CSV columns straight into Arrow buffers, on several threads
+
+`bench/results/2026-12-03-load-16.3.json`, three runs of `read_csv` only, measured while
+another build kept the machine busy (load average about 7 on 4 cores), so the times vary more
+than usual. The reader held each value as an optional value of 16 bytes and each text as a
+string of its own, kept the whole file and every step of the read until the end, and typed
+the columns one after the other. Now the cells of a column are cut into one block of text
+with the end of each cell, the file is freed once it is cut, the columns are typed on several
+threads, each column's values are written once into the memory of its Arrow array (an `int`
+column that needs `long` or `double` is widened in place), and a `String` column is its block
+of text, not copied.
+
+| `read_csv` | seconds | before / peak / after MB |
+| --- | ---: | --- |
+| after 16.1 | 0.71 | 57 / 540 / 135 |
+| after 16.3 | 0.37 to 0.50 | 57 / 278 to 296 / 139 to 143 |
+
+The read takes about half as long, and Java's took 0.76 s. The memory it needs while it runs
+went from 483 MB to about 230 MB above idle, for an 83 MB file and a table of about 80 MB;
+Java's went up 308 MB. Most of what is left is the file and its cells, both held while the
+file is cut. After the read the server holds about 5 MB more than before 16.3, which the
+measurements do not explain; the table itself is the same size.

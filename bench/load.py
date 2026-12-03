@@ -55,6 +55,59 @@ class Case:
     name: str
     setup: str
     timed: str
+    # When set, a script the client runs again every 10 ms after `timed` until it succeeds;
+    # the case's time ends with the first success.
+    until: str | None = None
+
+
+KAFKA_TOPIC = "loadbench_json"
+
+
+def kafka_cases(rows: int, broker: str) -> list[Case]:
+    """Consuming the JSON topic `produce_topic` filled, from its start, into an append table;
+    the case ends when the table holds every record."""
+    spec = ('{"Id": dtypes.long, "Sym": dtypes.string, "Price": dtypes.double, '
+            '"Qty": dtypes.int32, "Ts": dtypes.long, "Side": dtypes.string}')
+    setup = "from deephaven import dtypes\nfrom deephaven.stream.kafka import consumer as kc"
+    timed = f"""
+t = kc.consume({{"bootstrap.servers": {broker!r}}}, {KAFKA_TOPIC!r},
+               offsets=kc.ALL_PARTITIONS_SEEK_TO_BEGINNING, key_spec=kc.KeyValueSpec.IGNORE,
+               value_spec=kc.json_spec({spec}), table_type=kc.TableType.{{kind}}())
+"""
+    # A console script that waited for the table would hold Deephaven's update graph lock
+    # and keep the table from growing, so the client waits instead (`Case.until`).
+    until = f"if t.size < {rows}: raise RuntimeError('not yet')"
+    return [Case("kafka_json_append", setup, timed.replace("{kind}", "append"), until)]
+
+
+def produce_topic(rows: int, broker: str) -> None:
+    """Fills `KAFKA_TOPIC` with `rows` JSON records over 4 partitions, unless it already holds
+    them."""
+    import json as _json
+
+    from kafka import KafkaAdminClient, KafkaConsumer, KafkaProducer, TopicPartition
+    from kafka.admin import NewTopic
+
+    admin = KafkaAdminClient(bootstrap_servers=broker)
+    if KAFKA_TOPIC in admin.list_topics():
+        consumer = KafkaConsumer(bootstrap_servers=broker)
+        parts = [TopicPartition(KAFKA_TOPIC, p) for p in consumer.partitions_for_topic(KAFKA_TOPIC)]
+        held = sum(consumer.end_offsets(parts).values())
+        consumer.close()
+        if held == rows:
+            return
+        admin.delete_topics([KAFKA_TOPIC])
+        time.sleep(2)
+    admin.create_topics([NewTopic(KAFKA_TOPIC, num_partitions=4, replication_factor=1)])
+    admin.close()
+    producer = KafkaProducer(bootstrap_servers=broker, linger_ms=50, batch_size=1 << 20,
+                             compression_type=None)
+    for i in range(rows):
+        record = {"Id": i, "Sym": f"s{i % 1000}", "Price": ((i * 15485863) % 1000003) / 7.0,
+                  "Qty": (i * 31337) % 100003, "Ts": 1_700_000_000_000 + i, "Side": "B" if i % 2 else "S"}
+        producer.send(KAFKA_TOPIC, _json.dumps(record).encode(), partition=i % 4)
+    producer.flush()
+    producer.close()
 
 
 def cases(rows: int, data_dir: str) -> list[Case]:
@@ -201,6 +254,14 @@ def run_case(kind: str, case: Case, args: argparse.Namespace, log) -> dict:
         with Sampler(proc.pid) as sm:
             t0 = time.monotonic()
             s.run_script(case.timed)
+            while case.until is not None:
+                try:
+                    s.run_script(case.until)
+                    break
+                except Exception:
+                    if time.monotonic() - t0 > 600:
+                        raise
+                    time.sleep(0.01)
             seconds = time.monotonic() - t0
         time.sleep(2.0)
         after = rss_kb(proc.pid)
@@ -222,7 +283,11 @@ def run(args: argparse.Namespace) -> int:
     results = []
     with tempfile.TemporaryDirectory(prefix="oxhaven-load-") as data_dir:
         write_data(args.rows, data_dir)
-        selected = [c for c in cases(args.rows, data_dir) if not args.cases or c.name in args.cases.split(",")]
+        every = cases(args.rows, data_dir)
+        if args.kafka:
+            produce_topic(args.rows, args.kafka)
+            every += kafka_cases(args.rows, args.kafka)
+        selected = [c for c in every if not args.cases or c.name in args.cases.split(",")]
         with open(args.log, "w") as log:
             for case in selected:
                 for kind in servers:
@@ -266,6 +331,7 @@ def main(argv: list[str]) -> int:
     r.add_argument("--reps", type=int, default=1)
     r.add_argument("--cases", help="comma-separated case names")
     r.add_argument("--java-heap", default="4g")
+    r.add_argument("--kafka", help="host:port of a Kafka broker; adds the Kafka cases (docs/LOAD.md)")
     r.add_argument("--log", default="load-servers.log")
     r.add_argument("--out", required=True)
     rp = sub.add_parser("report")
