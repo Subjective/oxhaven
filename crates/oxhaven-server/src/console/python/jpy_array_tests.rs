@@ -319,6 +319,96 @@ assert jpy.cast(a, '[[J') is None
     );
 }
 
+/// An array made of a numpy array at once has the elements, or fails with the error,
+/// that converting the items one by one gives; so has an array of `String` made of a list
+/// of texts. Runs where numpy is installed.
+#[tokio::test]
+async fn arrays_made_at_once_are_those_made_item_by_item() {
+    let python = Python::start().await;
+    python.run(SETUP);
+    python.run(
+        r#"
+import warnings
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+class Items:
+    """A sequence that is neither a list nor a numpy array, whose items are converted one
+    by one."""
+
+    def __init__(self, items):
+        self.items = [items[i] for i in range(len(items))]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
+def one_by_one(name, items):
+    return jpy.array(name, Items(items))
+
+def outcome(make):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            made = make()
+        except BaseException as e:
+            return type(e).__name__, str(e)
+    return type(made).__name__, bytes(memoryview(made)) if isinstance(made, jpy._PrimitiveArray) else made._items
+
+if np is not None:
+    big = 2**62 + 12345
+    sources = [
+        np.array([0, 1, -1, 2**31, -2**31 - 1, 2**15 + 3, 65535, 65536, big, -big, 2**63 - 1, -2**63], np.int64),
+        np.array([0, 1, 127, 128, 255, 256, 40000, 2**32 - 1], np.uint32),
+        np.array([0, 2**63 - 1, 5], np.uint64),
+        np.array([0, 2**63, 5], np.uint64),
+        np.array([-128, 0, 127], np.int8),
+        np.array([1, -32768, 32767], np.int16),
+        np.array([7, -2**31, 2**31 - 1], np.int32),
+        np.array([0.5, -0.0, np.nan, np.inf, -np.inf, 1e300, -1e300, 2**24 + 1, 1e-310,
+                  -1.7976931348623157e308], np.float64),
+        np.array([0.25, np.nan, -3.4028234663852886e38], np.float32),
+        np.array([1.5, -2], np.float16),
+        np.array([True, False]),
+        np.array([1 + 2j]),
+        np.array(["1", "2"]),
+        np.array([1, None], object),
+        np.array([], np.int64),
+        np.array([], np.float64),
+        np.arange(10, dtype=np.int64)[::3],
+        np.arange(6, dtype=np.int32).astype(">i4"),
+    ]
+    for name in ("byte", "short", "char", "int", "long", "float", "double", "boolean"):
+        for source in sources:
+            expected = outcome(lambda: one_by_one(name, source))
+            assert outcome(lambda: jpy.array(name, source)) == expected, (name, source, expected)
+    # numpy's own subclasses and arrays of two dimensions are converted item by item
+    masked = np.ma.masked_array([1, 2], mask=[False, True])
+    assert outcome(lambda: jpy.array("long", masked)) == outcome(lambda: one_by_one("long", masked))
+
+texts = [
+    ["a", None, "", "é\x00", "z"],
+    ("a", None),
+    ["a", 1],
+    ["a", type("Text", (str,), {})("b")],
+    [],
+]
+if np is not None:
+    texts += [np.array(["a", "bc", ""]), np.array(["a", None], object), np.array(["a", 2], object), np.array([1, 2])]
+for source in texts:
+    expected = outcome(lambda: one_by_one("java.lang.String", source))
+    made = outcome(lambda: jpy.array("java.lang.String", source))
+    assert made == expected, (source, made, expected)
+    if made[0] == "String;":
+        assert [type(item) for item in made[1]] == [type(item) for item in expected[1]], source
+"#,
+    );
+}
+
 /// `deephaven.dtypes.array` makes the arrays `jpy.array` makes, and fails with the
 /// package's text around jpy's.
 #[tokio::test]

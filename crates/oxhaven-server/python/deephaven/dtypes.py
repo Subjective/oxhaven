@@ -233,7 +233,21 @@ def null_remap(dtype: DType) -> Callable[[Any], Any]:
     null_value = _PRIMITIVE_DTYPE_NULL_MAP.get(dtype)
     if null_value is None:
         raise TypeError("null_remap() must be called with a primitive DType")
-    return lambda v: null_value if v is None else v
+    return _NullRemap(null_value)
+
+
+class _NullRemap:
+    """`None` to a null value, any other value to itself: what `null_remap` returns. A
+    class, so that `array` can tell it from other functions and skip it where it changes
+    nothing."""
+
+    __slots__ = ("null_value",)
+
+    def __init__(self, null_value):
+        self.null_value = null_value
+
+    def __call__(self, v):
+        return self.null_value if v is None else v
 
 
 def _numpy():
@@ -347,7 +361,10 @@ def array(dtype: DType, seq: Optional[Sequence], remap: Optional[Callable[[Any],
         if remap:
             if not callable(remap):
                 raise ValueError("Not a callable")
-            seq = [remap(v) for v in seq]
+            # a numpy array of any type but `object` holds no `None`
+            unchanged = _is_ndarray(seq) and seq.ndim == 1 and seq.dtype.kind != "O"
+            if not (isinstance(remap, _NullRemap) and unchanged):
+                seq = [remap(v) for v in seq]
         if dtype == Instant:
             return _instant_array(seq)
         if dtype == bool_ and _is_ndarray(seq):

@@ -106,6 +106,8 @@ def time_table(period, start_time=None, blink_table: bool = False) -> Table:
 def _engine_values(data_type, values) -> list:
     """The values of an input column as the engine takes them: an instant as its
     nanoseconds since the epoch, in an array cell too."""
+    import jpy
+
     name = data_type.j_name
     if name == "java.time.Instant":
         return [None if value is None else value.epoch_nanos() for value in values]
@@ -113,6 +115,12 @@ def _engine_values(data_type, values) -> list:
     if component is not None:
         component = dtypes._from_java_name(component)
         return [None if value is None else _engine_values(component, value) for value in values]
+    if isinstance(values, jpy._PrimitiveArray):
+        # the engine reads the buffer of the array
+        return values
+    if isinstance(values, jpy._ObjectArray):
+        # the engine reads, and keeps nothing of, the list of the elements
+        return values._items
     return list(values)
 
 
