@@ -18,7 +18,7 @@ operation answers.
 | --- | --- | --- |
 | 16.1 | Return freed memory to the system when the server is idle (mimalloc's delayed purge and glibc's heap) | in review |
 | 16.2 | Tables from numpy, pandas and Python lists without per-cell Python work; `to_numpy` without extra copies; Arrow import without the GIL | planned |
-| 16.3 | CSV read: Arrow builders instead of `Vec<Option<T>>` and a `String` per cell, columns in parallel | planned |
+| 16.3 | CSV read: Arrow builders instead of `Vec<Option<T>>` and a `String` per cell, columns in parallel | done |
 | 16.4 | Writable column sources: no previous-value record for appended rows, bulk appends, input table changes as row sets | planned |
 | 16.5 | Flight: DoGet streamed with backpressure, DoPut without the copy of every body and off the async workers, no sentinel rewrite of columns without nulls | planned |
 | 16.6 | Parquet: bounded cache of decoded row groups, partial reads of a row group for small ranges | planned |
