@@ -1,0 +1,93 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "oxhaven",
+   "case": "idle",
+   "startup_s": 1.23,
+   "idle_mb": 55,
+   "before_mb": 55,
+   "seconds": 0.003,
+   "peak_mb": 57,
+   "after_mb": 57,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "empty_table_update",
+   "startup_s": 1.12,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.054,
+   "peak_mb": 216,
+   "after_mb": 160,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "new_table_numpy",
+   "startup_s": 1.13,
+   "idle_mb": 57,
+   "before_mb": 233,
+   "seconds": 6.226,
+   "peak_mb": 649,
+   "after_mb": 286,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "pandas_to_table",
+   "startup_s": 1.12,
+   "idle_mb": 57,
+   "before_mb": 407,
+   "seconds": 7.87,
+   "peak_mb": 916,
+   "after_mb": 473,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_pandas",
+   "startup_s": 1.02,
+   "idle_mb": 55,
+   "before_mb": 337,
+   "seconds": 0.052,
+   "peak_mb": 447,
+   "after_mb": 392,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_csv",
+   "startup_s": 1.12,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.714,
+   "peak_mb": 540,
+   "after_mb": 135,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet",
+   "startup_s": 1.12,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.002,
+   "peak_mb": 61,
+   "after_mb": 61,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "read_parquet_select",
+   "startup_s": 1.22,
+   "idle_mb": 57,
+   "before_mb": 58,
+   "seconds": 0.125,
+   "peak_mb": 251,
+   "after_mb": 162,
+   "rep": 0
+  }
+ ]
+}

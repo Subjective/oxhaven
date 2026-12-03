@@ -130,6 +130,51 @@ impl Args {
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// How often [`release_freed_memory`] hands memory that has been free for a while back to the
+/// system.
+const MEMORY_RELEASE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The free bytes glibc's malloc must hold before [`release_freed_memory`] trims its heap.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const GLIBC_TRIM_THRESHOLD: usize = 32 << 20;
+
+/// Starts a thread that, every [`MEMORY_RELEASE_INTERVAL`], returns freed memory to the
+/// system, so that the server's resident memory falls back after a large table is made or
+/// dropped instead of staying at its peak.
+///
+/// Both allocators of the process only do this as a side effect of a later allocation:
+/// mimalloc purges what has been free for longer than its delay (`MIMALLOC_PURGE_DELAY`,
+/// 1 s by default) when the thread that freed it next allocates, and glibc's malloc, which
+/// Python, numpy and the C libraries use, trims only the top of its main heap. The thread
+/// that made a table usually goes idle after it, so without this the memory of every
+/// transient copy made while loading stayed resident. Neither call frees memory still in
+/// use, and mimalloc's purge is a cheap check when nothing has expired.
+fn release_freed_memory() {
+    let spawned = std::thread::Builder::new()
+        .name("memory-release".to_string())
+        .spawn(|| loop {
+            std::thread::sleep(MEMORY_RELEASE_INTERVAL);
+            #[cfg(feature = "mimalloc")]
+            // SAFETY: mi_collect takes no pointers; it may be called from any thread at any
+            // time, and only returns memory that is free.
+            unsafe {
+                libmimalloc_sys::mi_collect(false);
+            }
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            // SAFETY: mallinfo2 and malloc_trim take no pointers and may be called from any
+            // thread; malloc_trim only gives back pages that hold no allocation. Trimming
+            // walks the whole heap, so it runs only when enough is free to be worth it.
+            unsafe {
+                if libc::mallinfo2().fordblks >= GLIBC_TRIM_THRESHOLD {
+                    libc::malloc_trim(0);
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!("Could not start the thread that returns freed memory: {error}");
+    }
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         host: "0.0.0.0".to_string(),
@@ -296,6 +341,7 @@ async fn run(args: Args, logs: Arc<LogBuffer>) -> Result<(), String> {
     })?;
     state.logs = logs;
     tracing::info!("Table operations use up to {} threads", use_threads(&args));
+    release_freed_memory();
     if let Some(directory) = &args.storage_root {
         let storage = StorageRoot::open(directory)?;
         tracing::info!("Storage in {}", storage.path().display());

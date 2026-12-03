@@ -40,6 +40,9 @@ libc = "0.2"
 # The server binary's allocator (MIT), built from its bundled C source; only the `mimalloc`
 # feature of oxhaven-server uses it (docs/BENCHMARK.md, "After task 9.13").
 mimalloc = { version = "0.1.52", default-features = false }
+# mimalloc's C functions beyond the allocator's (`mi_collect`), to return freed memory to the
+# system when the server is idle; `extended` adds `cty` (MIT OR Apache-2.0).
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 # The integers of any size under BigDecimal and BigInteger in formulas (MIT OR Apache-2.0);
 # arrow already brings all three.
 num-bigint = "0.5.1"
