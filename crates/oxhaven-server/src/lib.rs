@@ -53,6 +53,7 @@ use app::{
     ApplicationGrpc, ApplicationTicketResolver, Applications, Scope, ScopeTicketResolver,
     ScopedCompiler,
 };
+use barrage::Barrage;
 use flight::FlightGrpc;
 use inputtable::InputTableGrpc;
 use session::{
@@ -158,18 +159,29 @@ impl ServerState {
 
     /// The gRPC services of the server. A service task adds its service here; a call to a
     /// service that is not listed answers `UNIMPLEMENTED`.
+    ///
+    /// Must be called inside a tokio runtime: Barrage sends updates from its blocking
+    /// threads.
     pub fn routes(&self) -> Routes {
+        let barrage = Barrage::on_runtime(tokio::runtime::Handle::current());
         Routes::new(SessionServiceServer::new(SessionGrpc::new(
             self.sessions.clone(),
             self.tickets.clone(),
         )))
         .add_service(
-            FlightServiceServer::new(FlightGrpc::new(self.sessions.clone(), self.tickets.clone()))
-                .max_decoding_message_size(MAX_INBOUND_MESSAGE_SIZE),
+            FlightServiceServer::new(FlightGrpc::new(
+                self.sessions.clone(),
+                self.tickets.clone(),
+                barrage.clone(),
+            ))
+            .max_decoding_message_size(MAX_INBOUND_MESSAGE_SIZE),
         )
         .add_service(
-            BrowserFlightServiceServer::new(flight::BrowserFlightGrpc::new(self.tickets.clone()))
-                .max_decoding_message_size(MAX_INBOUND_MESSAGE_SIZE),
+            BrowserFlightServiceServer::new(flight::BrowserFlightGrpc::new(
+                self.tickets.clone(),
+                barrage,
+            ))
+            .max_decoding_message_size(MAX_INBOUND_MESSAGE_SIZE),
         )
         .add_service(InputTableServiceServer::new(InputTableGrpc::new(
             self.tickets.clone(),

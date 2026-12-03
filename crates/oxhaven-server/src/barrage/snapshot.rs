@@ -10,6 +10,7 @@ use oxhaven_proto::flight::FlightData;
 use super::codec::ColumnSet;
 use super::producer::{construct_snapshot, MAX_SNAPSHOT_CELL_COUNT, MIN_SNAPSHOT_CELL_COUNT};
 use super::writer::{snapshot_messages, SnapshotView, WireOptions};
+use crate::flight::Sink;
 use crate::session::ExportError;
 
 fn internal(problem: impl std::fmt::Display) -> ExportError {
@@ -43,6 +44,34 @@ pub fn snapshot_request_messages(
     reverse_viewport: bool,
     options: WireOptions,
 ) -> Result<Vec<FlightData>, ExportError> {
+    let mut messages = Vec::new();
+    snapshot_request_messages_into(
+        table,
+        nullable,
+        columns,
+        viewport,
+        reverse_viewport,
+        options,
+        &mut |message| {
+            messages.push(message);
+            true
+        },
+    )?;
+    Ok(messages)
+}
+
+/// [`snapshot_request_messages`], handing each message to `sink` as soon as it is written:
+/// one part of a static table is read at a time, and one message of it held at a time.
+/// Stops reading once the sink wants no more.
+pub fn snapshot_request_messages_into(
+    table: &Arc<dyn Table>,
+    nullable: &[bool],
+    columns: Option<&ColumnSet>,
+    viewport: Option<&RowSet>,
+    reverse_viewport: bool,
+    options: WireOptions,
+    sink: &mut Sink<'_>,
+) -> Result<(), ExportError> {
     let empty = RowSet::empty();
     let graph = table.update_graph().filter(|_| table.is_refreshing());
     if let Some(graph) = graph {
@@ -62,7 +91,7 @@ pub fn snapshot_request_messages(
                 .rows_added
                 .sub_set_for_positions(viewport, reverse_viewport)
         });
-        return snapshot_messages(
+        snapshot_messages(
             &message,
             nullable,
             &SnapshotView {
@@ -72,8 +101,10 @@ pub fn snapshot_request_messages(
                 keyspace_viewport: keyspace_viewport.as_ref(),
                 snapshot_columns: columns,
             },
+            sink,
         )
-        .map_err(internal);
+        .map_err(internal)?;
+        return Ok(());
     }
 
     let row_set = table.row_set();
@@ -106,7 +137,6 @@ pub fn snapshot_request_messages(
         parts.push(RowSet::empty());
     }
 
-    let mut messages = Vec::new();
     let mut sent = RowSet::empty();
     let last = parts.len().saturating_sub(1);
     for (index, part) in parts.iter().enumerate() {
@@ -129,7 +159,10 @@ pub fn snapshot_request_messages(
                 snapshot_columns: columns,
             }
         };
-        messages.extend(snapshot_messages(&message, nullable, &view).map_err(internal)?);
+        if !snapshot_messages(&message, nullable, &view, sink).map_err(internal)? {
+            // the client is gone
+            break;
+        }
     }
-    Ok(messages)
+    Ok(())
 }

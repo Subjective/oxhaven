@@ -11,15 +11,15 @@ use oxhaven_proto::flight::{
     Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightEndpoint, FlightInfo,
     HandshakeRequest, PollInfo, PutResult, SchemaResult, Ticket,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
-use super::encode::schema_message;
+use super::encode::{schema_message, Sink};
 use super::upload::{not_ported as not_ported_status, TableUpload, UploadError};
 use super::wire::wire_schema;
-use crate::barrage::{snapshot_request_messages, Barrage, WireOptions};
+use crate::barrage::{snapshot_request_messages_into, Barrage, WireOptions};
 use crate::schema::schema_ipc_bytes;
 use crate::session::{
     current_session, handshake, optional_session, DescribedFlight, Export, ExportBuilder,
@@ -68,12 +68,19 @@ pub(super) fn put_stream(
     tokio::spawn(async move {
         loop {
             let outcome = match messages.next().await {
-                Some(Ok(message)) => {
-                    if abandoned.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    put.message(message)
+                // Java's call is closed once its session ends: nothing more is read
+                Some(Ok(_)) if abandoned.load(Ordering::SeqCst) => break,
+                // a record batch is decoded on a blocking thread, off the async workers
+                Some(Ok(message)) if !message.data_body.is_empty() => {
+                    let (back, outcome) = off_async(move || {
+                        let outcome = put.message(message);
+                        (put, outcome)
+                    })
+                    .await;
+                    put = back;
+                    outcome
                 }
+                Some(Ok(message)) => put.message(message),
                 None => break,
                 // the client cancelled, or the connection broke
                 Some(Err(status)) => Err(status.into()),
@@ -87,11 +94,20 @@ pub(super) fn put_stream(
         }
         session.remove_on_close(on_close);
         if !abandoned.load(Ordering::SeqCst) {
-            put.complete();
+            // joining the batches into the table's columns is work for a blocking thread
+            off_async(move || put.complete()).await;
         }
         finished();
     });
     Ok(Box::pin(UnboundedReceiverStream::new(receiver)))
+}
+
+/// Runs `work` on a blocking thread and waits for it. A panic in it is raised again here.
+async fn off_async<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(failure) => std::panic::resume_unwind(failure.into_panic()),
+    }
 }
 
 fn boxed<T: Send + 'static>(
@@ -136,13 +152,14 @@ pub struct FlightGrpc {
 }
 
 impl FlightGrpc {
-    /// Must be called inside a tokio runtime: Barrage sends updates from its blocking
-    /// threads.
-    pub fn new(store: Arc<SessionStore>, router: Arc<TicketRouter>) -> Self {
+    /// `barrage` serves the subscriptions; the browser service shares it, so that one
+    /// table has one producer per update interval, whichever service its subscribers came
+    /// by.
+    pub fn new(store: Arc<SessionStore>, router: Arc<TicketRouter>, barrage: Arc<Barrage>) -> Self {
         Self {
             store,
             router,
-            barrage: Barrage::on_runtime(tokio::runtime::Handle::current()),
+            barrage,
         }
     }
 
@@ -198,6 +215,20 @@ impl FlightGrpc {
 /// `io.deephaven.extensions.barrage.util.BarrageUtil#createAndSendSnapshot`,
 /// `BarrageUtil#createAndSendStaticSnapshot`
 pub fn do_get_messages(table: &Arc<dyn Table>) -> Result<Vec<FlightData>, ExportError> {
+    let mut messages = Vec::new();
+    do_get_messages_into(table, &mut |message| {
+        messages.push(message);
+        true
+    })?;
+    Ok(messages)
+}
+
+/// [`do_get_messages`], handing each message to `sink` as soon as it is written. Stops once
+/// the sink wants no more.
+pub fn do_get_messages_into(
+    table: &Arc<dyn Table>,
+    sink: &mut Sink<'_>,
+) -> Result<(), ExportError> {
     // The schema is computed once: the batches are written the way it describes them.
     let schema = wire_schema(table);
     let nullable: Vec<bool> = table
@@ -210,14 +241,75 @@ pub fn do_get_messages(table: &Arc<dyn Table>) -> Result<Vec<FlightData>, Export
                 .map_or(true, |field| field.is_nullable())
         })
         .collect();
+    if !sink(schema_message(&schema)) {
+        return Ok(());
+    }
     // Java attaches a `BarrageUpdateMetadata` to the first batch of each part of the
     // snapshot, which a Flight client ignores.
-    let batches =
-        snapshot_request_messages(table, &nullable, None, None, false, WireOptions::default())?;
-    let mut messages = Vec::with_capacity(1 + batches.len());
-    messages.push(schema_message(&schema));
-    messages.extend(batches);
-    Ok(messages)
+    snapshot_request_messages_into(
+        table,
+        &nullable,
+        None,
+        None,
+        false,
+        WireOptions::default(),
+        sink,
+    )
+}
+
+/// How many messages of a `DoGet` wait for the client at most. The work that writes them
+/// waits while that many do, so a slow client holds back the writing and the server holds
+/// a few messages of a large table, not all of them.
+const DO_GET_QUEUE: usize = 2;
+
+/// The responses of a `DoGet`: the messages `messages` delivers, then the failure `failure`
+/// delivers if there is one. A failure goes out as soon as the messages already queued have
+/// gone, without waiting for more, and ends the call.
+fn do_get_responses(
+    messages: mpsc::Receiver<FlightData>,
+    failure: oneshot::Receiver<Status>,
+) -> BoxStream<FlightData> {
+    /// What may still come after the messages queued.
+    enum Then {
+        /// A failure, if the export fails.
+        Failure(oneshot::Receiver<Status>),
+        /// Only more messages: the export did not fail.
+        Messages,
+        /// Nothing: the failure has been sent.
+        Nothing,
+    }
+    let responses = futures_util::stream::unfold(
+        (messages, Then::Failure(failure)),
+        |(mut messages, then)| async move {
+            let mut failure = match then {
+                Then::Nothing => return None,
+                Then::Messages => {
+                    let message = messages.recv().await?;
+                    return Some((Ok(message), (messages, Then::Messages)));
+                }
+                Then::Failure(failure) => failure,
+            };
+            tokio::select! {
+                biased;
+                message = messages.recv() => match message {
+                    Some(message) => Some((Ok(message), (messages, Then::Failure(failure)))),
+                    // everything is written: what remains is the failure, if any
+                    None => {
+                        let status = failure.await.ok()?;
+                        Some((Err(status), (messages, Then::Nothing)))
+                    }
+                },
+                status = &mut failure => match status {
+                    Ok(status) => Some((Err(status), (messages, Then::Nothing))),
+                    Err(_) => {
+                        let message = messages.recv().await?;
+                        Some((Ok(message), (messages, Then::Messages)))
+                    }
+                },
+            }
+        },
+    );
+    Box::pin(responses)
 }
 
 /// What a `DoPut` call has received so far.
@@ -420,13 +512,13 @@ impl FlightService for FlightGrpc {
         let ticket = request.into_inner().ticket;
         let log_name = self.router.log_name(&ticket, "table")?;
         let export: Export = self.router.resolve(Some(&session), &ticket, "table")?;
-        let (responses, receiver) = mpsc::unbounded_channel();
-        let failures = responses.clone();
+        let (responses, receiver) = mpsc::channel(DO_GET_QUEUE);
+        let (failure, failed) = oneshot::channel();
         session
             .non_export()?
             .require([export])
             .on_error(move |status| {
-                let _ = failures.send(Err(status));
+                let _ = failure.send(status);
             })
             .submit(move |inputs| {
                 let Some(table) = inputs[0].as_table() else {
@@ -435,15 +527,14 @@ impl FlightService for FlightGrpc {
                     ))
                     .into());
                 };
-                for message in do_get_messages(table)? {
-                    if responses.send(Ok(message)).is_err() {
-                        // the client is gone
-                        break;
-                    }
-                }
+                // The work runs on a blocking thread, which waits here while the queue
+                // is full; it stops once the client is gone.
+                do_get_messages_into(table, &mut |message| {
+                    responses.blocking_send(message).is_ok()
+                })?;
                 Ok(ExportValue::unit())
             })?;
-        Ok(boxed(receiver))
+        Ok(Response::new(do_get_responses(receiver, failed)))
     }
 
     /// Uploads a table into the export a path descriptor names. The first message carries
@@ -487,5 +578,64 @@ impl FlightService for FlightGrpc {
         _request: Request<Empty>,
     ) -> Result<Response<Self::ListActionsStream>, Status> {
         not_ported("listActions")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio_stream::StreamExt;
+    use tonic::Code;
+
+    use super::*;
+
+    fn message(tag: u8) -> FlightData {
+        FlightData {
+            app_metadata: vec![tag].into(),
+            ..Default::default()
+        }
+    }
+
+    fn tag(response: Option<Result<FlightData, Status>>) -> Result<u8, Code> {
+        match response.expect("a response") {
+            Ok(message) => Ok(message.app_metadata[0]),
+            Err(status) => Err(status.code()),
+        }
+    }
+
+    #[tokio::test]
+    async fn do_get_sends_every_message_of_an_export_that_succeeded() {
+        let (messages, receiver) = mpsc::channel(DO_GET_QUEUE);
+        let (failure, failed) = oneshot::channel::<Status>();
+        messages.send(message(1)).await.unwrap();
+        // the export is done before its messages have gone
+        drop(failure);
+        let mut responses = do_get_responses(receiver, failed);
+        assert_eq!(tag(responses.next().await), Ok(1));
+        // the next messages come while the stream waits for them
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            messages.send(message(2)).await.unwrap();
+            messages.send(message(3)).await.unwrap();
+        });
+        assert_eq!(tag(responses.next().await), Ok(2));
+        assert_eq!(tag(responses.next().await), Ok(3));
+        assert!(responses.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn do_get_sends_a_failure_after_what_is_queued_and_ends() {
+        let (messages, receiver) = mpsc::channel(DO_GET_QUEUE);
+        let (failure, failed) = oneshot::channel();
+        messages.send(message(1)).await.unwrap();
+        failure.send(Status::internal("broken")).unwrap();
+        let mut responses = do_get_responses(receiver, failed);
+        assert_eq!(tag(responses.next().await), Ok(1));
+        // the writer is still there, and the failure does not wait for it
+        let next = tokio::time::timeout(Duration::from_secs(5), responses.next()).await;
+        assert_eq!(tag(next.expect("no wait")), Err(Code::Internal));
+        assert!(responses.next().await.is_none());
+        drop(messages);
     }
 }
