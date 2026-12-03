@@ -23,8 +23,9 @@ built the first slice. The follow-on tasks are 6.2 to 6.18.
    sent to `ListFields` listeners under the application id `scope`, and those a command
    changed are reported in its answer. Formulas name the variables; see "The query scope".
 5. **It is a cargo feature**, `python`, off by default. A default build needs no Python, has no
-   console and behaves as before. `cargo build -p oxhaven-server --features python` gives a
-   server whose console type is `python`.
+   console and behaves as before. `cargo build --release -p oxhaven-server --features python`
+   gives a server whose console type is `python`, at `target/release/oxhaven-server`. Run a
+   release build: a debug build computes tables 10 to 50 times more slowly.
 
 The language-independent half (the gRPC service, scope publication, the log buffer) is in
 `console/` behind the trait `ScriptSession` and is compiled and tested in every build.
@@ -960,7 +961,7 @@ Java reference (`start-java-ide.sh <port> app`) and this server load the same fi
 
 ```bash
 OXHAVEN_IDE_APP_DIR=$PWD/oracle/ide/app.d VIRTUAL_ENV=$PWD/oracle/.venv \
-  target/debug/oxhaven-server --psk oxhaven --web-root ~/oxhaven-web --app-dir oracle/ide/app.d
+  target/release/oxhaven-server --psk oxhaven --web-root ~/oxhaven-web --app-dir oracle/ide/app.d
 node oracle/ide/ide-test.js --url dh+psk://oxhaven@127.0.0.1:10000
 ```
 
