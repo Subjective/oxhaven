@@ -17,15 +17,9 @@ Status: early. Not ready for data anyone depends on.
   business calendars, and tables from other servers via `deephaven.uri` and `deephaven.barrage`.
 - HTTPS ([TLS](docs/TLS.md)).
 
-Not supported: Groovy, SQL, Iceberg, S3, JDBC, and most Java calls through `jpy`. Anything not
-ported fails with an error naming the Java method. Known differences from Deephaven are listed
-in [PARITY.md](PARITY.md).
-
-## Contributing
-
-Start with [AGENTS.md](AGENTS.md).
+Not supported: Groovy, SQL, Iceberg, S3, JDBC, and most Java calls through `jpy`. Known
+differences from Deephaven are listed in [PARITY.md](PARITY.md).
 
 ## License
 
-[Apache 2.0](LICENSE). The Python package is named `deephaven` so existing scripts run
-unchanged; whether that name can be used is still an open question before any release.
+Licensed under the [Apache License 2.0](LICENSE).
