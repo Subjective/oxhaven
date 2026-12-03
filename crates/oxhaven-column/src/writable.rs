@@ -1,7 +1,8 @@
 //! A writable column addressed by row key, with previous values for the current cycle.
 
+use crate::appended::Pieces;
 use crate::tables::named_by;
-use crate::tracked::{Clock, Tracked};
+use crate::tracked::{updating_step, Clock, Reader, Tracked};
 use crate::{arrow_failure, failure, parallel};
 use arrow::array::{new_null_array, Array, ArrayRef, UInt32Array};
 use arrow::compute::{concat, interleave, take};
@@ -9,15 +10,15 @@ use oxhaven_contracts::rowset::{RowKey, RowSet};
 use oxhaven_contracts::schema::ColumnType;
 use oxhaven_contracts::shift::RowSetShiftData;
 use oxhaven_contracts::table::{ColumnSource, Table, TableFailure};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, PoisonError, RwLock};
 
 /// A value's place in storage: the batch it was written in and its index there.
-type Slot = (u32, u32);
+pub(crate) type Slot = (u32, u32);
 
 /// Where every unset row key reads from: the single null of batch 0. No written value is
 /// in batch 0, so this slot also stands for "no value" in the map of slots.
-const NULL_SLOT: Slot = (0, 0);
+pub(crate) const NULL_SLOT: Slot = (0, 0);
 
 /// Scattered rows are gathered in pieces of this many rows, on the threads [`parallel`]
 /// allows, when there are at least two pieces of them.
@@ -44,9 +45,13 @@ const GATHER_PIECE_ROWS: usize = 1 << 16;
 /// points the written row keys at it. Nothing here is specific to a column type. Arrays
 /// whose values were mostly overwritten or removed are compacted away on a later write.
 ///
-/// The place of each row key's value is kept in a flat array indexed by row key while the
-/// keys are dense, as those of an in-memory table, an input table or a stream's table
-/// are, and in an ordered map otherwise. A read of rows that were written in row order is
+/// While every key from 0 to the number of rows has a value and writes only append rows,
+/// replace a range of them or cut rows off the end, as those of an append-only table or a
+/// blink table do, the places of the values are a short list of pieces of the written
+/// arrays, and previous values are that list as the cycle began: nothing is stored per row.
+/// The first other write turns the list into a place for each row key, kept in a flat array
+/// indexed by row key while the keys are dense, as those of an in-memory table or an input
+/// table are, and in an ordered map otherwise. A read of rows that were written in row order is
 /// a slice of the written array, or a concatenation of a few; any other read gathers the
 /// values, in pieces on several threads when there are many. A read takes the source's
 /// lock once, whatever the number of rows.
@@ -58,8 +63,75 @@ pub struct WritableSource {
     state: RwLock<State>,
 }
 
+/// Where the values of the keys are.
+enum Layout {
+    /// Every key below a length has a value: [`crate::appended`].
+    Appended(Appended),
+    /// A place for each key that has a value.
+    Slots(Tracked<Slot>),
+}
+
+struct Appended {
+    now: Pieces,
+    /// The pieces as the step began, recorded by its first write.
+    prev: Option<(u64, Pieces)>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl Appended {
+    /// The previous pieces when they are those of the step under way.
+    fn live_prev(&self) -> Option<&Pieces> {
+        let step = updating_step(self.clock.as_ref());
+        match &self.prev {
+            Some((recorded, pieces)) if step == Some(*recorded) => Some(pieces),
+            _ => None,
+        }
+    }
+
+    /// Starts one write: records the pieces as they are at the first write of an updating
+    /// step, and forgets those of an earlier step.
+    fn begin(&mut self) {
+        match updating_step(self.clock.as_ref()) {
+            Some(step) if self.prev.as_ref().is_some_and(|(at, _)| *at == step) => {}
+            Some(step) => self.prev = Some((step, self.now.clone())),
+            None => self.prev = None,
+        }
+    }
+
+    /// The same values as places by key, with the previous values of the step under way.
+    fn into_slots(self) -> Tracked<Slot> {
+        let dense = |pieces: &Pieces| pieces.slots_of(&RowSet::flat(pieces.len()));
+        let now = dense(&self.now);
+        let prev = self.live_prev().map(dense).map(|before| {
+            let keys = now.len().max(before.len());
+            let at = |slots: &[Slot], key: usize| slots.get(key).copied();
+            let changed = (0..keys).filter(|&key| at(&now, key) != at(&before, key));
+            let recorded: BTreeMap<RowKey, Option<Slot>> = changed
+                .map(|key| (key as RowKey, at(&before, key)))
+                .collect();
+            (self.prev.as_ref().map_or(0, |(step, _)| *step), recorded)
+        });
+        Tracked::from_dense(NULL_SLOT, now, self.clock, prev)
+    }
+}
+
+/// A read view of the places of the values, now or before.
+enum View<'a> {
+    Pieces(&'a Pieces),
+    Slots(Reader<'a, Slot>),
+}
+
+impl View<'_> {
+    fn get(&self, key: RowKey) -> Slot {
+        match self {
+            View::Pieces(pieces) => pieces.slot(key),
+            View::Slots(reader) => reader.get(key),
+        }
+    }
+}
+
 struct State {
-    slots: Tracked<Slot>,
+    layout: Layout,
     /// Written arrays. Batch 0 is a single null.
     batches: Vec<ArrayRef>,
     /// Total length of `batches`, excluding batch 0.
@@ -91,7 +163,11 @@ impl WritableSource {
         Self {
             column_type,
             state: RwLock::new(State {
-                slots: Tracked::new(NULL_SLOT),
+                layout: Layout::Appended(Appended {
+                    now: Pieces::default(),
+                    prev: None,
+                    clock: None,
+                }),
                 batches: vec![null],
                 stored: 0,
                 tables,
@@ -107,7 +183,16 @@ impl WritableSource {
     /// # Panics
     /// If called twice, as Java throws.
     pub fn start_tracking_prev(&self, clock: Arc<dyn Clock>) {
-        self.write().slots.start_tracking_prev(clock);
+        match &mut self.write().layout {
+            Layout::Appended(appended) => {
+                assert!(
+                    appended.clock.is_none(),
+                    "start_tracking_prev called twice on one source"
+                );
+                appended.clock = Some(clock);
+            }
+            Layout::Slots(slots) => slots.start_tracking_prev(clock),
+        }
     }
 
     /// Writes `values` at `rows`: the i-th value goes to the i-th row key in increasing order.
@@ -116,7 +201,13 @@ impl WritableSource {
     /// Behavior: io.deephaven.engine.table.impl.sources.IntegerSparseArraySource#fillFromChunk
     pub fn fill(&self, rows: &RowSet, values: &ArrayRef) -> Result<(), TableFailure> {
         self.check(values, rows.size())?;
-        self.write().store(rows.iter(), values)
+        let range = match (rows.first_row_key(), rows.last_row_key()) {
+            (Some(first), Some(last)) if (last - first + 1) as u64 == rows.size() => {
+                Some(first as u64)
+            }
+            _ => None,
+        };
+        self.write().store(range, rows.iter(), values)
     }
 
     /// Writes `values` at `keys` in the order given. When a key repeats, its last value wins.
@@ -127,7 +218,12 @@ impl WritableSource {
         if let Some(bad) = keys.iter().find(|&&k| k < 0) {
             return Err(failure(format!("cannot write at row key {bad}")));
         }
-        self.write().store(keys.iter().copied(), values)
+        let ascending = (keys.windows(2)).all(|pair| pair[0].checked_add(1) == Some(pair[1]));
+        let range = keys
+            .first()
+            .filter(|_| ascending)
+            .map(|&first| first as u64);
+        self.write().store(range, keys.iter().copied(), values)
     }
 
     /// Makes `rows` read as null and releases their values. Use it for removed rows.
@@ -137,7 +233,24 @@ impl WritableSource {
     pub fn remove(&self, rows: &RowSet) {
         let mut state = self.write();
         state.compact_if_wasteful();
-        let mut writer = state.slots.write();
+        if let Layout::Appended(appended) = &mut state.layout {
+            let len = appended.now.len();
+            if len == 0 {
+                return;
+            }
+            let held = rows.sub_set_by_key_range(0, len as RowKey - 1);
+            match held.first_row_key() {
+                None => return,
+                // The keys from one on to the end: the pieces are cut there.
+                Some(first) if len - first as u64 == held.size() => {
+                    appended.begin();
+                    appended.now.truncate(first as u64);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        let mut writer = state.slots().write();
         for key in rows.iter() {
             writer.put(key, None);
         }
@@ -198,7 +311,19 @@ impl WritableSource {
 
     fn chunk_at(&self, rows: &RowSet, use_prev: bool) -> Result<ArrayRef, TableFailure> {
         let state = self.read();
-        let reader = state.slots.read(use_prev);
+        let reader = match state.view(use_prev) {
+            View::Slots(reader) => reader,
+            View::Pieces(pieces) => {
+                if let Some(runs) = pieces.runs(rows) {
+                    return concat_runs(&state.batches, &runs);
+                }
+                let slots = pieces.slots_of(rows);
+                let batches = &state.batches;
+                return in_pieces(slots.len(), |offset, length| {
+                    gather(batches, &slots[offset..offset + length])
+                });
+            }
+        };
         let within = |array: &&[Slot]| {
             let last = rows
                 .last_row_key()
@@ -244,7 +369,7 @@ fn in_pieces(
 
 /// A run of slots that follow each other in one batch: the batch, the index of the first
 /// and how many.
-type Run = (u32, u32, usize);
+pub(crate) type Run = (u32, u32, usize);
 
 /// The runs that the `rows` slots of `slices`, taken one slice after the other, are made
 /// of, if they are few enough (one for every 32 rows) for a concatenation of slices of the
@@ -289,8 +414,68 @@ fn concat_runs(batches: &[ArrayRef], runs: &[Run]) -> Result<ArrayRef, TableFail
 }
 
 impl State {
+    /// The places of the values as a view, now or before.
+    fn view(&self, use_prev: bool) -> View<'_> {
+        match &self.layout {
+            Layout::Appended(appended) => View::Pieces(match appended.live_prev() {
+                Some(prev) if use_prev => prev,
+                _ => &appended.now,
+            }),
+            Layout::Slots(slots) => View::Slots(slots.read(use_prev)),
+        }
+    }
+
+    /// The places by key, made of the pieces at the first write that needs them.
+    fn slots(&mut self) -> &mut Tracked<Slot> {
+        if let Layout::Appended(appended) = &mut self.layout {
+            let appended = std::mem::replace(
+                appended,
+                Appended {
+                    now: Pieces::default(),
+                    prev: None,
+                    clock: None,
+                },
+            );
+            self.layout = Layout::Slots(appended.into_slots());
+        }
+        match &mut self.layout {
+            Layout::Slots(slots) => slots,
+            Layout::Appended(_) => unreachable!("the layout was just changed"),
+        }
+    }
+
+    /// The number of keys that have a value.
+    #[cfg(test)]
+    fn len(&self) -> u64 {
+        match &self.layout {
+            Layout::Appended(appended) => appended.now.len(),
+            Layout::Slots(slots) => slots.len() as u64,
+        }
+    }
+
+    /// Whether the places are pieces or a flat array by key, not an ordered map.
+    #[cfg(test)]
+    fn is_flat(&self) -> bool {
+        match &self.layout {
+            Layout::Appended(_) => true,
+            Layout::Slots(slots) => slots.is_flat_array(),
+        }
+    }
+
+    /// Whether previous values of an earlier or the current step are kept.
+    #[cfg(test)]
+    fn has_prev_record(&self) -> bool {
+        match &self.layout {
+            Layout::Appended(appended) => appended.prev.is_some(),
+            Layout::Slots(slots) => slots.has_prev_record(),
+        }
+    }
+
+    /// Writes `values` at `keys`; `range` is the first of them when they are consecutive
+    /// and increasing.
     fn store(
         &mut self,
+        range: Option<u64>,
         keys: impl Iterator<Item = RowKey>,
         values: &ArrayRef,
     ) -> Result<(), TableFailure> {
@@ -309,7 +494,14 @@ impl State {
         if let Some(tables) = &mut self.tables {
             tables.extend(named_by(values));
         }
-        let mut writer = self.slots.write();
+        if let Layout::Appended(appended) = &mut self.layout {
+            if let Some(first) = range.filter(|first| *first <= appended.now.len()) {
+                appended.begin();
+                appended.now.put(first, batch, values.len() as u32);
+                return Ok(());
+            }
+        }
+        let mut writer = self.slots().write();
         for (index, key) in keys.enumerate() {
             writer.put(key, Some((batch, index as u32)));
         }
@@ -331,8 +523,11 @@ impl State {
                 "shift of row key {key} by {delta} leaves the key space"
             )));
         }
+        if moves.is_empty() {
+            return Ok(());
+        }
         self.compact_if_wasteful();
-        let mut writer = self.slots.write();
+        let mut writer = self.slots().write();
         let lifted: Vec<(RowKey, Option<Slot>)> = moves
             .iter()
             .map(|&(key, delta)| (key + delta, writer.put(key, None)))
@@ -348,7 +543,13 @@ impl State {
     /// recorded, because those still point into the old arrays; the first write of the next
     /// cycle gets the chance instead.
     fn compact_if_wasteful(&mut self) {
-        let mut writer = self.slots.write();
+        if matches!(self.layout, Layout::Appended(_)) {
+            return self.compact_pieces();
+        }
+        let Layout::Slots(slots) = &mut self.layout else {
+            unreachable!("the layout was matched")
+        };
+        let mut writer = slots.write();
         if writer.map().has_prev_record() {
             return;
         }
@@ -372,6 +573,73 @@ impl State {
             self.batches.push(compacted);
             self.stored = live;
             writer.replace_all((0..live as u32).map(|index| (1, index)));
+        }
+    }
+}
+
+impl State {
+    /// [`State::compact_if_wasteful`] for pieces: arrays no piece uses any more are
+    /// dropped, and when what is left is still mostly dead or in many small pieces, the
+    /// values are copied to one array. Skipped while the pieces of the step under way are
+    /// kept, which name the arrays as they are.
+    fn compact_pieces(&mut self) {
+        let Layout::Appended(appended) = &mut self.layout else {
+            return;
+        };
+        if appended.live_prev().is_some() {
+            return;
+        }
+        appended.prev = None;
+        let live = appended.now.len();
+        let batches = self.batches.len() as u64 - 1;
+        let pieces = appended.now.pieces().len() as u64;
+        let fragmented = |pieces: u64| pieces > 64 && pieces * 64 > live;
+        let mostly_dead = |stored: u64| stored > 2 * live + 1024;
+        let dropped = batches > pieces || mostly_dead(self.stored) || fragmented(pieces);
+        if dropped {
+            // Keep batch 0 and the batches a piece names, in their order.
+            let mut used = vec![false; self.batches.len()];
+            used[0] = true;
+            for piece in appended.now.pieces() {
+                used[piece.batch as usize] = true;
+            }
+            let mut renumbered = vec![0u32; self.batches.len()];
+            let mut kept = 0u32;
+            for (index, used) in used.iter().enumerate() {
+                if *used {
+                    renumbered[index] = kept;
+                    kept += 1;
+                }
+            }
+            let mut index = 0;
+            self.batches.retain(|_| {
+                index += 1;
+                used[index - 1]
+            });
+            appended.now.renumber(&renumbered);
+            self.stored = self.batches[1..].iter().map(|b| b.len() as u64).sum();
+        }
+        let pieces = appended.now.pieces().len() as u64;
+        if !(mostly_dead(self.stored) || fragmented(pieces)) || live > u64::from(u32::MAX) {
+            if let Some(tables) = self.tables.as_mut().filter(|_| dropped) {
+                *tables = self.batches[1..].iter().flat_map(named_by).collect();
+            }
+            return;
+        }
+        let slots = appended.now.slots_of(&RowSet::flat(live));
+        let Ok(compacted) = gather(&self.batches, &slots) else {
+            return;
+        };
+        self.batches.truncate(1);
+        self.stored = 0;
+        if let Some(tables) = &mut self.tables {
+            *tables = named_by(&compacted);
+        }
+        appended.now = Pieces::default();
+        if live > 0 {
+            self.batches.push(compacted);
+            self.stored = live;
+            appended.now = Pieces::whole(1, live as u32);
         }
     }
 }
@@ -429,7 +697,7 @@ impl ColumnSource for WritableSource {
 
     fn chunk_by_keys(&self, keys: &[RowKey], use_prev: bool) -> Result<ArrayRef, TableFailure> {
         let state = self.read();
-        let reader = state.slots.read(use_prev);
+        let reader = state.view(use_prev);
         let batches = &state.batches;
         in_pieces(keys.len(), |offset, length| {
             let keys = &keys[offset..offset + length];
@@ -694,7 +962,7 @@ mod tests {
             vec![Some(-1)]
         );
         // Nothing may be kept either: a record would hold up compaction until the next write.
-        assert!(!source.read().slots.has_prev_record());
+        assert!(!source.read().has_prev_record());
         clock.start_cycle();
         assert_eq!(
             ints(source.prev_chunk(&RowSet::from_keys([1]))),
@@ -1071,8 +1339,8 @@ mod tests {
             clock.finish_cycle();
             assert_eq!(ints(source.prev_chunk(&rows)), now[0], "{cycle}");
             assert_eq!(ints(source.chunk_by_keys(&keys, true)), now[1], "{cycle}");
-            assert_eq!(source.read().slots.len(), model.len(), "{cycle}");
-            forms[usize::from(source.read().slots.is_flat_array())] += 1;
+            assert_eq!(source.read().len() as usize, model.len(), "{cycle}");
+            forms[usize::from(source.read().is_flat())] += 1;
         }
         // Both forms were in use.
         assert!(forms[0] > 20 && forms[1] > 20, "{forms:?}");
@@ -1183,5 +1451,185 @@ mod tests {
         assert_eq!(runs, Some(vec![(1, 7, 2), (2, 0, 2), (1, 9, 1)]));
         assert_eq!(runs_of([&slots[..]].into_iter(), 95), None);
         assert_eq!(runs_of(std::iter::empty(), 0), None);
+    }
+
+    /// Appends, writes of ranges that start at or before the last row, cuts of the rows at
+    /// the end and replacements of every row as a blink table makes them, in and out of
+    /// cycles, against a map with a copy of itself from the start of the cycle. On some
+    /// seeds a scattered write or a shift turns the pieces into places by key mid-cycle.
+    #[test]
+    fn appended_rows_agree_with_a_map_through_random_changes() {
+        let mut layouts = [0, 0];
+        for seed in oxhaven_testkit::test_seeds(0..40) {
+            let clock = ManualClock::idle_at(1);
+            let source = WritableSource::new(ColumnType::Int);
+            source.start_tracking_prev(clock.clone());
+            let mut model: BTreeMap<RowKey, Option<i32>> = BTreeMap::new();
+            let mut random = random_from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let scatters = seed % 3 == 0;
+            for cycle in 0..60 {
+                let before = model.clone();
+                clock.start_cycle();
+                for _ in 0..1 + random(4) {
+                    let end = model.keys().next_back().map_or(0, |key| key + 1);
+                    let fill = |model: &mut BTreeMap<RowKey, Option<i32>>,
+                                rows: RowSet,
+                                random: &mut dyn FnMut(u64) -> u64| {
+                        let values: Vec<Option<i32>> = (rows.iter())
+                            .map(|_| (random(9) > 0).then(|| random(1000) as i32))
+                            .collect();
+                        source.fill(&rows, &int_array(values.clone())).unwrap();
+                        model.extend(rows.iter().zip(values));
+                    };
+                    match random(20) {
+                        0..=7 => {
+                            let rows = RowSet::from_range(end, end + random(50) as RowKey);
+                            fill(&mut model, rows, &mut random);
+                        }
+                        8..=11 => {
+                            let first = random(end as u64 + 1) as RowKey;
+                            let rows = RowSet::from_range(first, first + random(30) as RowKey);
+                            fill(&mut model, rows, &mut random);
+                        }
+                        12..=14 => {
+                            let first = random(end as u64 + 1) as RowKey;
+                            source.remove(&RowSet::from_range(first, end + 5));
+                            model.retain(|key, _| *key < first);
+                        }
+                        15 | 16 => {
+                            let size = random(60) as RowKey;
+                            model.clear();
+                            if size > 0 {
+                                fill(&mut model, RowSet::from_range(0, size - 1), &mut random);
+                            }
+                            source.remove(&RowSet::from_range(size, end.max(size)));
+                        }
+                        17 | 18 => {
+                            let first = random(end as u64 + 1) as RowKey;
+                            let keys: Vec<RowKey> =
+                                (first..first + 1 + random(20) as RowKey).collect();
+                            let values: Vec<Option<i32>> =
+                                keys.iter().map(|_| Some(random(1000) as i32)).collect();
+                            source
+                                .fill_by_keys(&keys, &int_array(values.clone()))
+                                .unwrap();
+                            model.extend(keys.iter().copied().zip(values));
+                        }
+                        _ if scatters && end > 3 => {
+                            if random(2) == 0 {
+                                source.remove(&RowSet::from_keys([1]));
+                                model.remove(&1);
+                            } else {
+                                source.shift(&RowSet::from_keys([end - 1]), 3).unwrap();
+                                let value = model.remove(&(end - 1)).flatten();
+                                model.insert(end + 2, value);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let end = model
+                    .keys()
+                    .chain(before.keys())
+                    .max()
+                    .map_or(0, |key| key + 1);
+                let rows = RowSet::from_range(0, end + 2);
+                let mut keys: Vec<RowKey> = rows.iter().collect();
+                keys.reverse();
+                keys.extend([NULL_ROW_KEY, 0, 0]);
+                let ordered: Vec<RowKey> = rows.iter().collect();
+                let what = format!("seed {seed}, cycle {cycle}");
+                assert_eq!(
+                    ints(source.chunk(&rows)),
+                    model_at(&model, &ordered),
+                    "{what}"
+                );
+                assert_eq!(
+                    ints(source.prev_chunk(&rows)),
+                    model_at(&before, &ordered),
+                    "{what}"
+                );
+                let read = source.chunk_by_keys(&keys, false);
+                assert_eq!(ints(read), model_at(&model, &keys), "{what}");
+                let read = source.chunk_by_keys(&keys, true);
+                assert_eq!(ints(read), model_at(&before, &keys), "{what}");
+                let part = rows.sub_set_by_position_range(rows.size() / 3, rows.size() / 2);
+                let ordered: Vec<RowKey> = part.iter().collect();
+                assert_eq!(
+                    ints(source.prev_chunk(&part)),
+                    model_at(&before, &ordered),
+                    "{what}"
+                );
+                clock.finish_cycle();
+                if random(4) == 0 {
+                    // A write while idle is seen now and before alike.
+                    let end = model.keys().next_back().map_or(0, |key| key + 1);
+                    let rows = RowSet::from_range(end, end + 2);
+                    source
+                        .fill(&rows, &int_array([Some(1), None, Some(3)]))
+                        .unwrap();
+                    model.extend(rows.iter().zip([Some(1), None, Some(3)]));
+                }
+                let ordered: Vec<RowKey> = rows.iter().collect();
+                assert_eq!(
+                    ints(source.prev_chunk(&rows)),
+                    model_at(&model, &ordered),
+                    "{what}"
+                );
+                assert_eq!(source.read().len() as usize, model.len(), "{what}");
+            }
+            let appended = matches!(source.read().layout, Layout::Appended(_));
+            assert_eq!(appended, !scatters, "seed {seed}");
+            layouts[usize::from(appended)] += 1;
+        }
+        assert!(layouts[0] > 0 && layouts[1] > 0, "{layouts:?}");
+    }
+
+    /// A blink table's column, whose rows are all replaced on every cycle, and an
+    /// append-only table's, which grows on every cycle, keep a few pieces and arrays, and
+    /// no record per row.
+    #[test]
+    fn blink_and_append_only_columns_keep_pieces_not_rows() {
+        let clock = ManualClock::idle_at(1);
+        let blink = WritableSource::new(ColumnType::Int);
+        let append = WritableSource::new(ColumnType::Int);
+        blink.start_tracking_prev(clock.clone());
+        append.start_tracking_prev(clock.clone());
+        let mut size: RowKey = 0;
+        let mut total: RowKey = 0;
+        for cycle in 0..100 {
+            clock.start_cycle();
+            let new = 1000 + (cycle * 7919) % 3000;
+            let values = int_array((0..new).map(|i| Some((total + i) as i32)));
+            blink.fill(&RowSet::flat(new as u64), &values).unwrap();
+            if size > new {
+                blink.remove(&RowSet::from_range(new, size - 1));
+            }
+            let rows = RowSet::from_range(total, total + new - 1);
+            append
+                .fill(&rows, &blink.chunk(&RowSet::flat(new as u64)).unwrap())
+                .unwrap();
+            let previous = (total - size..total)
+                .map(|i| Some(i as i32))
+                .collect::<Vec<_>>();
+            assert_eq!(ints(blink.prev_chunk(&RowSet::flat(size as u64))), previous);
+            assert_eq!(ints(append.prev_chunk(&rows)), vec![None; new as usize]);
+            clock.finish_cycle();
+            size = new;
+            total += new;
+        }
+        let all = RowSet::flat(total as u64);
+        assert_eq!(
+            ints(append.chunk(&all)),
+            (0..total).map(|i| Some(i as i32)).collect::<Vec<_>>()
+        );
+        for (source, most) in [(&blink, 3), (&append, 101)] {
+            let state = source.read();
+            let Layout::Appended(appended) = &state.layout else {
+                panic!("the rows are kept as places by key");
+            };
+            assert!(appended.now.pieces().len() <= most);
+            assert!(state.batches.len() <= most + 1, "{}", state.batches.len());
+        }
     }
 }

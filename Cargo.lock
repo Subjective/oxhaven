@@ -1388,6 +1388,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "oxhaven-contracts",
+ "oxhaven-testkit",
 ]
 
 [[package]]
