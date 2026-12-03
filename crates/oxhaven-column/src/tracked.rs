@@ -63,7 +63,7 @@ enum Current<V> {
 ///
 /// The current values are in a flat array indexed by key while the keys are dense (at most
 /// four array cells per value), and in an ordered map otherwise; the map changes form by
-/// itself as keys come and go. One value, given to [`Tracked::new`], stands for "no value"
+/// itself as keys come and go. One value, given to [`Tracked::from_dense`], stands for "no value"
 /// in the array and is never stored for a key.
 ///
 /// Previous values are recorded only while a clock is attached and its phase is updating.
@@ -94,17 +94,28 @@ pub(crate) struct Tracked<V> {
 }
 
 impl<V: Copy + PartialEq> Tracked<V> {
-    /// An empty map; `absent` must never be put as a value.
-    pub(crate) fn new(absent: V) -> Self {
-        Self {
-            current: Current::Dense(Vec::new()),
+    /// A map with `dense[k]` at each key `k` (none where it is `absent`, which is never put
+    /// as a value), keeping previous values with `clock` if given, and with `prev`, the
+    /// values the keys it names held before step `step` changed them, recorded.
+    pub(crate) fn from_dense(
+        absent: V,
+        dense: Vec<V>,
+        clock: Option<Arc<dyn Clock>>,
+        prev: Option<(u64, BTreeMap<RowKey, Option<V>>)>,
+    ) -> Self {
+        let size = dense.iter().filter(|value| **value != absent).count();
+        let (prev_step, prev) = prev.unwrap_or_default();
+        let mut map = Self {
+            current: Current::Dense(dense),
             absent,
-            size: 0,
-            writes_until_look: DENSE_FLOOR,
-            prev: BTreeMap::new(),
-            prev_step: 0,
-            clock: None,
-        }
+            size,
+            writes_until_look: size.max(DENSE_FLOOR),
+            prev,
+            prev_step,
+            clock,
+        };
+        map.look();
+        map
     }
 
     /// Behavior: io.deephaven.engine.table.ColumnSource#startTrackingPrevValues, including
@@ -229,6 +240,9 @@ impl<V: Copy + PartialEq> Tracked<V> {
             Current::Dense(dense) => {
                 let held = dense.iter().rposition(|value| *value != absent);
                 dense.truncate(held.map_or(0, |last| last + 1));
+                if dense.capacity() > 2 * dense.len().max(DENSE_FLOOR) {
+                    dense.shrink_to_fit();
+                }
                 if dense.len() > self.size.max(DENSE_FLOOR).saturating_mul(4) {
                     let dense = std::mem::take(dense);
                     let held = (0..).zip(dense).filter(|(_, value)| *value != absent);

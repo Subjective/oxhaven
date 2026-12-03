@@ -16,7 +16,7 @@ use oxhaven_contracts::schema::{ColumnDefinition, TableDefinition};
 use oxhaven_contracts::table::{ColumnSource, InputTable, Table, TableAttributes, TableFailure};
 use oxhaven_contracts::unported;
 use oxhaven_contracts::update::{ModifiedColumnSet, TableUpdate};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -161,7 +161,7 @@ fn make(
         let batch = writer.arrange_rows(initial)?;
         writer.add(&mut state, &batch, &mut changes)?;
     }
-    let rows: RowSet = changes.added.iter().copied().collect();
+    let rows = changes.added.clone();
 
     let mut spec = TableSpec::new(
         definition,
@@ -208,49 +208,45 @@ struct RowState {
     row_of_key: BTreeMap<Box<[u8]>, RowKey>,
 }
 
-/// The net effect of one cycle's changes on the row set.
+/// The net effect of one cycle's changes on the row set. Each change is of a set of
+/// distinct rows, which is the change of each of its rows one after the other.
 ///
 /// Behavior: io.deephaven.engine.table.impl.UpdatableTable.RowSetChangeRecorderImpl
 struct Changes {
     /// The table's rows before this cycle.
     before: RowSet,
-    added: BTreeSet<RowKey>,
-    removed: BTreeSet<RowKey>,
-    modified: BTreeSet<RowKey>,
+    added: RowSet,
+    removed: RowSet,
+    modified: RowSet,
 }
 
 impl Changes {
     fn new(before: RowSet) -> Self {
         Self {
             before,
-            added: BTreeSet::new(),
-            removed: BTreeSet::new(),
-            modified: BTreeSet::new(),
+            added: RowSet::empty(),
+            removed: RowSet::empty(),
+            modified: RowSet::empty(),
         }
     }
 
-    fn add(&mut self, key: RowKey) {
+    fn add(&mut self, rows: &RowSet) {
         // A row removed and added back within one cycle looks modified.
-        if self.removed.remove(&key) {
-            self.modified.insert(key);
-        } else {
-            self.added.insert(key);
-        }
+        let back = rows.intersect(&self.removed);
+        self.removed.remove(&back);
+        self.modified.insert(&back);
+        self.added.insert(&rows.minus(&back));
     }
 
-    fn remove(&mut self, key: RowKey) {
-        if self.before.contains(key) {
-            self.removed.insert(key);
-        }
-        self.added.remove(&key);
-        self.modified.remove(&key);
+    fn remove(&mut self, rows: &RowSet) {
+        self.removed.insert(&rows.intersect(&self.before));
+        self.added.remove(rows);
+        self.modified.remove(rows);
     }
 
-    fn modify(&mut self, key: RowKey) {
+    fn modify(&mut self, rows: &RowSet) {
         // A row added and then modified within one cycle stays added.
-        if !self.added.contains(&key) {
-            self.modified.insert(key);
-        }
+        self.modified.insert(&rows.minus(&self.added));
     }
 
     /// Behavior: io.deephaven.engine.table.impl.UpdatableTable#run
@@ -261,9 +257,9 @@ impl Changes {
             ModifiedColumnSet::All
         };
         TableUpdate {
-            added: self.added.into_iter().collect(),
-            removed: self.removed.into_iter().collect(),
-            modified: self.modified.into_iter().collect(),
+            added: self.added,
+            removed: self.removed,
+            modified: self.modified,
             modified_columns,
             ..TableUpdate::empty()
         }
@@ -350,9 +346,7 @@ impl Writer {
             let first = state.next_row;
             state.next_row += size as RowKey;
             let rows = RowSet::from_range(first, state.next_row - 1);
-            for key in rows.iter() {
-                changes.add(key);
-            }
+            changes.add(&rows);
             for (column, values) in self.columns.iter().zip(values) {
                 column.fill(&rows, values)?;
             }
@@ -362,6 +356,12 @@ impl Writer {
         let key_values: Vec<ArrayRef> = key_columns.iter().map(|&i| values[i].clone()).collect();
         let first_new = state.next_row;
         let mut destinations = Vec::with_capacity(size);
+        // Rows of keys deleted before, which come back, and rows of keys that were in the
+        // table before this batch. A key comes back at its first row of the batch at most,
+        // so applying all of the first and then all of the second is applying them in the
+        // batch's order.
+        let mut back = Vec::new();
+        let mut modified = Vec::new();
         for key in self.key_bytes(size, &key_values)? {
             let row = match state.row_of_key.get(&key).copied() {
                 None => {
@@ -371,13 +371,13 @@ impl Writer {
                 // The key was deleted: it gets its row back.
                 Some(deleted) if deleted < 0 => {
                     let row = -(deleted + 1);
-                    changes.add(row);
+                    back.push(row);
                     row
                 }
                 Some(row) => {
                     // A row first seen earlier in this batch is recorded as added below.
                     if row < first_new {
-                        changes.modify(row);
+                        modified.push(row);
                     }
                     row
                 }
@@ -385,8 +385,10 @@ impl Writer {
             state.row_of_key.insert(key, row);
             destinations.push(row);
         }
-        for row in first_new..state.next_row {
-            changes.add(row);
+        changes.add(&RowSet::from_keys(back));
+        changes.modify(&RowSet::from_keys(modified));
+        if state.next_row > first_new {
+            changes.add(&RowSet::from_range(first_new, state.next_row - 1));
         }
         for (column, values) in self.columns.iter().zip(values) {
             column.fill_by_keys(&destinations, values)?;
@@ -406,14 +408,14 @@ impl Writer {
         for key in self.key_bytes(rows, key_values)? {
             if let Some(row) = state.row_of_key.get_mut(&key) {
                 if *row >= 0 {
-                    changes.remove(*row);
                     deleted.push(*row);
                     *row = -(*row + 1);
                 }
             }
         }
         // Release the values. The key keeps its row key for a later add.
-        let deleted: RowSet = deleted.into_iter().collect();
+        let deleted = RowSet::from_keys(deleted);
+        changes.remove(&deleted);
         for column in &self.columns {
             column.remove(&deleted);
         }

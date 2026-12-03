@@ -13,63 +13,81 @@
 //!
 //! Behavior: io.deephaven.kafka.ingest.JsonNodeUtil
 
+use std::borrow::Cow;
+
 use crate::{not_ported, KafkaError};
 
 /// Jackson's `StreamReadConstraints`: the deepest nesting and the longest number it reads.
 const MAX_DEPTH: usize = 1000;
 const MAX_NUMBER_LENGTH: usize = 1000;
 
-/// A node of Jackson's tree, or the `MissingNode` a pointer that finds nothing gives.
+/// A node of Jackson's tree, or the `MissingNode` a pointer that finds nothing gives. Its
+/// text borrows from the JSON it was read from where it can: a string without escapes, a
+/// name, the digits of a number.
 #[derive(Clone, PartialEq, Debug)]
-pub enum Node {
+pub enum Node<'a> {
     Missing,
     Null,
     Bool(bool),
     /// A number without fraction and exponent: Jackson's `IntNode`, `LongNode` or
     /// `BigIntegerNode`, by size.
-    Integer(Integer),
+    Integer(Integer<'a>),
     /// A number with a fraction or an exponent: Jackson's `DecimalNode`.
-    Decimal(Decimal),
-    Text(Text),
-    Array(Vec<Node>),
+    Decimal(Decimal<'a>),
+    Text(Text<'a>),
+    Array(Vec<Node<'a>>),
     /// The fields in the order of their first appearance; a repeated name keeps its place
     /// and takes the later value, as Jackson's `ObjectNode` does.
-    Object(Vec<(String, Node)>),
+    Object(Vec<(Cow<'a, str>, Node<'a>)>),
 }
 
 /// An integer as written: its sign and its digits, without leading zeros. Zero has no sign.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Integer {
+pub struct Integer<'a> {
     negative: bool,
-    digits: String,
+    digits: Cow<'a, str>,
 }
 
-/// A `BigDecimal`: `digits * 10^-scale`, with the scale Java gives the text it was read
-/// from (`1.50` has scale 2, `1e3` scale -3). Zero has no sign.
+/// A `BigDecimal`: the digits of `written` without its point, times `10^-scale`, with the
+/// scale Java gives the text it was read from (`1.50` has scale 2, `1e3` scale -3). Zero
+/// has no sign.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Decimal {
+pub struct Decimal<'a> {
     negative: bool,
-    digits: String,
+    /// The number as written, without its sign: digits, then a point and digits, an
+    /// exponent, or both.
+    written: Cow<'a, str>,
+    /// How many digits come before the point, and after it.
+    whole: usize,
+    fraction: usize,
     scale: i32,
 }
 
 /// A string. Java's strings are UTF-16 and may hold a surrogate without its pair, which
 /// Rust's cannot: such a surrogate is U+FFFD in `value`, and `unpaired` says there was one.
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Text {
-    value: String,
+pub struct Text<'a> {
+    value: Cow<'a, str>,
     unpaired: bool,
     /// The first UTF-16 code unit, as Java's `String#charAt(0)` gives it.
     first: Option<u16>,
 }
 
-impl Text {
+impl Text<'_> {
     #[cfg(test)]
     fn of(value: &str) -> Self {
         Self {
-            value: value.to_owned(),
+            value: Cow::Owned(value.to_owned()),
             unpaired: false,
             first: value.encode_utf16().next(),
+        }
+    }
+
+    fn into_owned(self) -> Text<'static> {
+        Text {
+            value: Cow::Owned(self.value.into_owned()),
+            unpaired: self.unpaired,
+            first: self.first,
         }
     }
 }
@@ -86,7 +104,18 @@ fn parse_failure(error: impl std::fmt::Display) -> KafkaError {
 ///
 /// Behavior: com.fasterxml.jackson.databind.ObjectMapper#readTree(String), with
 /// `JsonNodeFactory.withExactBigDecimals(true)` and `USE_BIG_DECIMAL_FOR_FLOATS`
-pub fn parse(text: &str) -> Result<Node, KafkaError> {
+pub fn parse(text: &str) -> Result<Node<'_>, KafkaError> {
+    parse_kept(text, Kept::All)
+}
+
+/// [`parse`], keeping of the tree only what `paths` lead to: the rest is read and checked
+/// as Jackson reads it, and left out. A pointer of `paths` finds the same node in this
+/// tree as in the whole one.
+pub(crate) fn parse_paths<'a>(text: &'a str, paths: &Paths) -> Result<Node<'a>, KafkaError> {
+    parse_kept(text, Kept::Paths(paths))
+}
+
+fn parse_kept<'a>(text: &'a str, kept: Kept<'_>) -> Result<Node<'a>, KafkaError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
@@ -97,13 +126,93 @@ pub fn parse(text: &str) -> Result<Node, KafkaError> {
     if parser.at == parser.bytes.len() {
         return Ok(Node::Missing);
     }
-    parser.value()
+    parser.value(kept)
+}
+
+/// The parts of a tree that pointers lead to.
+#[derive(Default, Debug)]
+pub(crate) struct Paths {
+    /// Whether a pointer ends here, which needs all of the node.
+    whole: bool,
+    /// What the pointers that go on look for next, and where they lead from there.
+    next: Vec<(Segment, Paths)>,
+}
+
+impl Paths {
+    /// The parts that `pointers` lead to.
+    pub(crate) fn of<'p>(pointers: impl IntoIterator<Item = &'p Pointer>) -> Self {
+        let mut paths = Paths::default();
+        for pointer in pointers {
+            let mut at = &mut paths;
+            for segment in &pointer.segments {
+                let found = at.next.iter().position(|(known, _)| known == segment);
+                let index = found.unwrap_or_else(|| {
+                    at.next.push((segment.clone(), Paths::default()));
+                    at.next.len() - 1
+                });
+                at = &mut at.next[index].1;
+            }
+            at.whole = true;
+        }
+        paths
+    }
+
+    fn kept(&self) -> Kept<'_> {
+        if self.whole {
+            Kept::All
+        } else {
+            Kept::Paths(self)
+        }
+    }
+
+    /// What is kept of the field `name` of an object.
+    fn field(&self, name: &str) -> Kept<'_> {
+        let found = self.next.iter().find(|(segment, _)| segment.name == name);
+        found.map_or(Kept::Nothing, |(_, paths)| paths.kept())
+    }
+
+    /// What is kept of the item at `index` of an array.
+    fn item(&self, index: usize) -> Kept<'_> {
+        let found = self
+            .next
+            .iter()
+            .find(|(segment, _)| segment.index == Some(index));
+        found.map_or(Kept::Nothing, |(_, paths)| paths.kept())
+    }
+}
+
+/// What of a value the parser keeps.
+#[derive(Clone, Copy)]
+enum Kept<'p> {
+    All,
+    /// The parts these paths lead to.
+    Paths(&'p Paths),
+    /// Nothing: the value is only read and checked.
+    Nothing,
+}
+
+impl Kept<'_> {
+    fn field(self, name: &str) -> Self {
+        match self {
+            Kept::All => Kept::All,
+            Kept::Paths(paths) => paths.field(name),
+            Kept::Nothing => Kept::Nothing,
+        }
+    }
+
+    fn item(self, index: usize) -> Self {
+        match self {
+            Kept::All => Kept::All,
+            Kept::Paths(paths) => paths.item(index),
+            Kept::Nothing => Kept::Nothing,
+        }
+    }
 }
 
 /// Reads one JSON value from the start of `text`, as Jackson's `ObjectMapper#readTree`
 /// does, and returns it with the text that follows it. The error is the parser's detail.
 /// Text without a value is `Node::Missing`.
-pub(crate) fn parse_prefix(text: &str) -> Result<(Node, &str), String> {
+pub(crate) fn parse_prefix(text: &str) -> Result<(Node<'_>, &str), String> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
@@ -114,14 +223,14 @@ pub(crate) fn parse_prefix(text: &str) -> Result<(Node, &str), String> {
     if parser.at == parser.bytes.len() {
         return Ok((Node::Missing, ""));
     }
-    match parser.value() {
+    match parser.value(Kept::All) {
         Ok(node) => Ok((node, &text[parser.at..])),
         Err(error) => Err(error.to_string()),
     }
 }
 
 /// Jackson's compact JSON of `node`; a lone surrogate is written as U+FFFD.
-pub(crate) fn compact(node: &Node) -> String {
+pub(crate) fn compact(node: &Node<'_>) -> String {
     let mut out = String::new();
     // Only a lone surrogate fails, and none is kept here.
     if write_json(node, &mut out).is_err() {
@@ -131,7 +240,32 @@ pub(crate) fn compact(node: &Node) -> String {
     out
 }
 
-impl Node {
+impl<'a> Node<'a> {
+    /// The same node, owning its text.
+    pub(crate) fn into_owned(self) -> Node<'static> {
+        let owned = |text: Cow<'_, str>| Cow::Owned(text.into_owned());
+        match self {
+            Node::Missing => Node::Missing,
+            Node::Null => Node::Null,
+            Node::Bool(value) => Node::Bool(value),
+            Node::Integer(Integer { negative, digits }) => Node::Integer(Integer {
+                negative,
+                digits: owned(digits),
+            }),
+            Node::Decimal(decimal) => Node::Decimal(Decimal {
+                written: owned(decimal.written),
+                ..decimal
+            }),
+            Node::Text(text) => Node::Text(text.into_owned()),
+            Node::Array(items) => Node::Array(items.into_iter().map(Node::into_owned).collect()),
+            Node::Object(fields) => Node::Object(
+                (fields.into_iter())
+                    .map(|(name, value)| (owned(name), value.into_owned()))
+                    .collect(),
+            ),
+        }
+    }
+
     /// The text of a text node.
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
@@ -154,7 +288,7 @@ impl Node {
     }
 
     /// The field `name` of an object node.
-    pub(crate) fn get(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Node<'a>> {
         match self {
             Node::Object(fields) => fields.iter().find(|(field, _)| field == name).map(|f| &f.1),
             _ => None,
@@ -169,7 +303,7 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.at).copied()
     }
@@ -185,10 +319,12 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self) -> Result<Node, KafkaError> {
+    /// The next value, with what `kept` keeps of it; `Null` for a container that is
+    /// kept not at all.
+    fn value(&mut self, kept: Kept<'_>) -> Result<Node<'a>, KafkaError> {
         match self.peek() {
-            Some(b'{') => self.container(b'}'),
-            Some(b'[') => self.container(b']'),
+            Some(b'{') => self.object(kept),
+            Some(b'[') => self.array(kept),
             Some(b'"') => Ok(Node::Text(self.string()?)),
             Some(b't') => self.word("true", Node::Bool(true)),
             Some(b'f') => self.word("false", Node::Bool(false)),
@@ -198,7 +334,7 @@ impl Parser<'_> {
         }
     }
 
-    fn word(&mut self, word: &str, node: Node) -> Result<Node, KafkaError> {
+    fn word(&mut self, word: &str, node: Node<'a>) -> Result<Node<'a>, KafkaError> {
         let end = self.at + word.len();
         let rest = self.bytes.get(end).copied();
         if self.bytes.get(self.at..end) != Some(word.as_bytes())
@@ -210,7 +346,8 @@ impl Parser<'_> {
         Ok(node)
     }
 
-    fn container(&mut self, close: u8) -> Result<Node, KafkaError> {
+    /// Enters a container: one level deeper, past its opening bracket and white space.
+    fn enter(&mut self) -> Result<(), KafkaError> {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
             // Behavior: com.fasterxml.jackson.core.StreamReadConstraints#validateNestingDepth
@@ -220,50 +357,94 @@ impl Parser<'_> {
             ));
         }
         self.at += 1;
-        let mut fields: Vec<(String, Node)> = Vec::new();
-        let mut items = Vec::new();
         self.skip_whitespace();
-        if self.peek() == Some(close) {
+        Ok(())
+    }
+
+    /// After a member of a container: whether another follows, or the container ends.
+    fn next_member(&mut self, close: u8) -> Result<bool, KafkaError> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b',') => {
+                self.at += 1;
+                self.skip_whitespace();
+                Ok(true)
+            }
+            Some(b) if b == close => {
+                self.at += 1;
+                self.depth -= 1;
+                Ok(false)
+            }
+            _ => self.fail("was expecting comma or the end of a container"),
+        }
+    }
+
+    /// The name of a field and the colon after it.
+    fn field_name(&mut self) -> Result<Cow<'a, str>, KafkaError> {
+        if self.peek() != Some(b'"') {
+            return self.fail("was expecting double-quote to start field name");
+        }
+        let name = self.string()?;
+        self.skip_whitespace();
+        if self.peek() != Some(b':') {
+            return self.fail("was expecting a colon");
+        }
+        self.at += 1;
+        self.skip_whitespace();
+        Ok(name.value)
+    }
+
+    /// The nodes of an object are kept in `kept`'s parts; a field not kept is read and left
+    /// out, and an object kept not at all is `Null`.
+    fn object(&mut self, kept: Kept<'_>) -> Result<Node<'a>, KafkaError> {
+        self.enter()?;
+        let mut fields: Vec<(Cow<'a, str>, Node<'a>)> = Vec::new();
+        if self.peek() == Some(b'}') {
             self.at += 1;
+            self.depth -= 1;
         } else {
             loop {
-                self.skip_whitespace();
-                if close == b'}' {
-                    if self.peek() != Some(b'"') {
-                        return self.fail("was expecting double-quote to start field name");
-                    }
-                    let name = self.string()?;
-                    self.skip_whitespace();
-                    if self.peek() != Some(b':') {
-                        return self.fail("was expecting a colon");
-                    }
-                    self.at += 1;
-                    self.skip_whitespace();
-                    let value = self.value()?;
+                let name = self.field_name()?;
+                let field = kept.field(&name);
+                let value = self.value(field)?;
+                if !matches!(field, Kept::Nothing) {
                     // Behavior: com.fasterxml.jackson.databind.node.ObjectNode#replace
-                    match fields.iter_mut().find(|(field, _)| *field == name.value) {
+                    match fields.iter_mut().find(|(known, _)| *known == name) {
                         Some((_, old)) => *old = value,
-                        None => fields.push((name.value, value)),
+                        None => fields.push((name, value)),
                     }
-                } else {
-                    items.push(self.value()?);
                 }
-                self.skip_whitespace();
-                match self.peek() {
-                    Some(b',') => self.at += 1,
-                    Some(b) if b == close => {
-                        self.at += 1;
-                        break;
-                    }
-                    _ => return self.fail("was expecting comma or the end of a container"),
+                if !self.next_member(b'}')? {
+                    break;
                 }
             }
         }
-        self.depth -= 1;
-        Ok(if close == b'}' {
-            Node::Object(fields)
+        Ok(match kept {
+            Kept::Nothing => Node::Null,
+            _ => Node::Object(fields),
+        })
+    }
+
+    /// [`Parser::object`] for an array: an item not kept still takes its place, from
+    /// which the later ones are counted.
+    fn array(&mut self, kept: Kept<'_>) -> Result<Node<'a>, KafkaError> {
+        self.enter()?;
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.at += 1;
+            self.depth -= 1;
         } else {
-            Node::Array(items)
+            loop {
+                let item = kept.item(items.len());
+                items.push(self.value(item)?);
+                if !self.next_member(b']')? {
+                    break;
+                }
+            }
+        }
+        Ok(match kept {
+            Kept::Nothing => Node::Null,
+            _ => Node::Array(items),
         })
     }
 
@@ -282,33 +463,52 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<Text, KafkaError> {
+    /// The characters up to the next quote, backslash or control character.
+    fn run(&mut self) -> &'a str {
+        let start = self.at;
+        while let Some(b) = self.peek() {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                break;
+            }
+            self.at += 1;
+        }
+        &self.text[start..self.at]
+    }
+
+    fn string(&mut self) -> Result<Text<'a>, KafkaError> {
         self.at += 1;
+        let first_unit = |run: &str| run.encode_utf16().next();
+        let run = self.run();
+        if self.peek() == Some(b'"') {
+            // No escape: the text as it is in the JSON.
+            self.at += 1;
+            return Ok(Text {
+                value: Cow::Borrowed(run),
+                unpaired: false,
+                first: first_unit(run),
+            });
+        }
         let mut text = Text {
-            value: String::new(),
+            value: Cow::Owned(run.to_owned()),
             unpaired: false,
-            first: None,
+            first: first_unit(run),
         };
-        let push_unit = |text: &mut Text, unit: u16, c: char, unpaired: bool| {
+        let push_unit = |text: &mut Text<'a>, unit: u16, c: char, unpaired: bool| {
             if text.first.is_none() && text.value.is_empty() {
                 text.first = Some(unit);
             }
-            text.value.push(c);
+            text.value.to_mut().push(c);
             text.unpaired |= unpaired;
         };
+        let mut first_run = true;
         loop {
-            let start = self.at;
-            while let Some(b) = self.peek() {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.at += 1;
-            }
-            let run = &self.text[start..self.at];
+            // The characters after an escape; those before the first are in `text`.
+            let run = if first_run { "" } else { self.run() };
+            first_run = false;
             if let Some(c) = run.chars().next() {
                 let mut units = [0u16; 2];
                 push_unit(&mut text, c.encode_utf16(&mut units)[0], c, false);
-                text.value.push_str(&run[c.len_utf8()..]);
+                text.value.to_mut().push_str(&run[c.len_utf8()..]);
             }
             match self.peek() {
                 None => return self.fail("unexpected end of input in a string"),
@@ -368,7 +568,7 @@ impl Parser<'_> {
         }
     }
 
-    fn digits(&mut self) -> &str {
+    fn digits(&mut self) -> &'a str {
         let start = self.at;
         while self.peek().is_some_and(|b| b.is_ascii_digit()) {
             self.at += 1;
@@ -379,13 +579,14 @@ impl Parser<'_> {
     /// Behavior: com.fasterxml.jackson.core.json.ReaderBasedJsonParser#_parseNumber,
     /// `StreamReadConstraints#validateIntegerLength` and `#validateFPLength`, and
     /// `java.math.BigDecimal#BigDecimal(String)`, which refuses a scale outside an `int`
-    fn number(&mut self) -> Result<Node, KafkaError> {
+    fn number(&mut self) -> Result<Node<'a>, KafkaError> {
         let start = self.at;
         let negative = self.peek() == Some(b'-');
         if negative {
             self.at += 1;
         }
-        let whole = self.digits().to_owned();
+        let unsigned = self.at;
+        let whole = self.digits();
         if whole.is_empty() {
             return self.fail("expected digit (0-9) to follow minus sign");
         }
@@ -395,7 +596,7 @@ impl Parser<'_> {
         let mut fraction = None;
         if self.peek() == Some(b'.') {
             self.at += 1;
-            let digits = self.digits().to_owned();
+            let digits = self.digits();
             if digits.is_empty() {
                 return self.fail("Decimal point not followed by a digit");
             }
@@ -404,28 +605,25 @@ impl Parser<'_> {
         let mut exponent = None;
         if matches!(self.peek(), Some(b'e' | b'E')) {
             self.at += 1;
-            let sign = match self.peek() {
+            let negative = match self.peek() {
                 Some(b'-') => {
                     self.at += 1;
-                    "-"
+                    true
                 }
                 Some(b'+') => {
                     self.at += 1;
-                    ""
+                    false
                 }
-                _ => "",
+                _ => false,
             };
             let digits = self.digits();
             if digits.is_empty() {
                 return self.fail("Exponent indicator not followed by a digit");
             }
-            exponent = Some(format!("{sign}{digits}"));
+            exponent = Some((negative, digits));
         }
-        let length = whole.len()
-            + fraction.as_ref().map_or(0, String::len)
-            + exponent
-                .as_ref()
-                .map_or(0, |e| e.trim_start_matches('-').len());
+        let fraction_digits = fraction.map_or(0, str::len);
+        let length = whole.len() + fraction_digits + exponent.map_or(0, |(_, digits)| digits.len());
         if length > MAX_NUMBER_LENGTH {
             return self.fail(&format!(
                 "Number value length ({length}) exceeds the maximum allowed ({MAX_NUMBER_LENGTH})"
@@ -435,28 +633,35 @@ impl Parser<'_> {
             let negative = negative && whole != "0";
             return Ok(Node::Integer(Integer {
                 negative,
-                digits: whole,
+                digits: Cow::Borrowed(whole),
             }));
         }
         let written = &self.text[start..self.at];
-        let fraction = fraction.unwrap_or_default();
         // A number of at most a thousand digits saturates long before i64 does.
-        let exponent: i64 = exponent.map_or(0, |e| e.parse().unwrap_or(i64::MAX));
-        let scale = i32::try_from(fraction.len() as i64 - exponent).map_err(|_| {
-            KafkaError::Record(format!(
-                "java.lang.NumberFormatException: Value \"{written}\" can not be deserialized \
+        let exponent: i64 = exponent.map_or(0, |(negative, digits)| {
+            let size: i64 = digits.parse().unwrap_or(i64::MAX);
+            if negative {
+                -size
+            } else {
+                size
+            }
+        });
+        let scale =
+            i32::try_from((fraction_digits as i64).saturating_sub(exponent)).map_err(|_| {
+                KafkaError::Record(format!(
+                    "java.lang.NumberFormatException: Value \"{written}\" can not be deserialized \
                  as `java.math.BigDecimal`, reason:  Exponent overflow."
-            ))
-        })?;
-        let digits = format!("{whole}{fraction}");
-        let digits = match digits.trim_start_matches('0') {
-            "" => "0".to_owned(),
-            rest => rest.to_owned(),
-        };
-        let negative = negative && digits != "0";
+                ))
+            })?;
+        let zero = whole
+            .bytes()
+            .chain(fraction.unwrap_or("").bytes())
+            .all(|b| b == b'0');
         Ok(Node::Decimal(Decimal {
-            negative,
-            digits,
+            negative: negative && !zero,
+            written: Cow::Borrowed(&self.text[unsigned..self.at]),
+            whole: whole.len(),
+            fraction: fraction_digits,
             scale,
         }))
     }
@@ -533,7 +738,7 @@ impl Pointer {
     /// Behavior: com.fasterxml.jackson.databind.JsonNode#at(JsonPointer), with the `_at` of
     /// `ObjectNode` (a field by name, also when the name is a number), `ArrayNode` (an
     /// element by index) and the value nodes (nothing)
-    pub fn at<'a>(&self, root: &'a Node) -> &'a Node {
+    pub fn at<'n, 'a>(&self, root: &'n Node<'a>) -> &'n Node<'a> {
         let mut node = root;
         for segment in &self.segments {
             let next = match node {
@@ -567,8 +772,8 @@ fn array_index(name: &str) -> Option<usize> {
 }
 
 /// The low 64 bits of the integer written as `digits`.
-fn low_bits(digits: &str) -> u64 {
-    digits.bytes().fold(0u64, |value, digit| {
+fn low_bits(digits: impl Iterator<Item = u8>) -> u64 {
+    digits.fold(0u64, |value, digit| {
         value.wrapping_mul(10).wrapping_add(u64::from(digit - b'0'))
     })
 }
@@ -581,16 +786,21 @@ fn signed(negative: bool, value: u64) -> i64 {
     }
 }
 
-impl Integer {
+impl Integer<'_> {
     /// The low 64 bits, as `intValue` and `longValue` of each of Jackson's integer nodes
     /// keep the low bits.
     fn low_bits(&self) -> i64 {
-        signed(self.negative, low_bits(&self.digits))
+        signed(self.negative, low_bits(self.digits.bytes()))
     }
 
     /// The value if it is an `IntNode` or a `LongNode`, not a `BigIntegerNode`.
     fn as_long(&self) -> Option<i64> {
-        self.text().parse().ok()
+        let size: u64 = self.digits.parse().ok()?;
+        if self.negative {
+            0i64.checked_sub_unsigned(size)
+        } else {
+            i64::try_from(size).ok()
+        }
     }
 
     fn text(&self) -> String {
@@ -599,44 +809,69 @@ impl Integer {
     }
 
     fn double(&self) -> f64 {
-        self.text().parse().expect("digits are a number")
+        let size: f64 = self.digits.parse().expect("digits are a number");
+        if self.negative {
+            -size
+        } else {
+            size
+        }
     }
 }
 
-impl Decimal {
-    /// The low 64 bits of the integer part.
+impl Decimal<'_> {
+    /// The digits, with the point taken out.
+    fn digit_bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        let written = self.written.as_bytes();
+        let fraction = &written[(self.whole + 1).min(written.len())..][..self.fraction];
+        written[..self.whole].iter().chain(fraction).copied()
+    }
+
+    /// The digits without leading zeros, "0" for zero.
+    fn digits(&self) -> String {
+        let digits: String = self.digit_bytes().map(char::from).collect();
+        match digits.trim_start_matches('0') {
+            "" => "0".to_owned(),
+            rest => rest.to_owned(),
+        }
+    }
+
+    /// The low 64 bits of the integer part. Leading zeros change nothing.
     ///
     /// Behavior: java.math.BigDecimal#intValue and #longValue, which truncate toward zero
     /// and keep the low bits
     fn low_bits(&self) -> i64 {
+        let count = self.whole + self.fraction;
         let value = if self.scale <= 0 {
             let power = 10u64.wrapping_pow(self.scale.unsigned_abs());
-            low_bits(&self.digits).wrapping_mul(power)
+            low_bits(self.digit_bytes()).wrapping_mul(power)
         } else {
             let scale = self.scale as usize;
-            if scale >= self.digits.len() {
+            if scale >= count {
                 0
             } else {
-                low_bits(&self.digits[..self.digits.len() - scale])
+                low_bits(self.digit_bytes().take(count - scale))
             }
         };
         signed(self.negative, value)
     }
 
-    /// Behavior: java.math.BigDecimal#doubleValue, correctly rounded
+    /// Behavior: java.math.BigDecimal#doubleValue, correctly rounded: Rust's reading of
+    /// the number as written is too, and it is the same number
     fn double(&self) -> f64 {
-        let sign = if self.negative { "-" } else { "" };
-        let exponent = -i64::from(self.scale);
-        format!("{sign}{}e{exponent}", self.digits)
-            .parse()
-            .expect("digits and an exponent are a number")
+        let size: f64 = self.written.parse().expect("a JSON number is a number");
+        // Zero has no sign, also when it was written with one.
+        if self.negative {
+            -size
+        } else {
+            size
+        }
     }
 
     /// Behavior: java.math.BigDecimal#toString: plain digits where the exponent is small,
     /// scientific notation otherwise, and every digit that was written.
     fn text(&self) -> String {
         let sign = if self.negative { "-" } else { "" };
-        let digits = &self.digits;
+        let digits = &self.digits();
         let scale = i64::from(self.scale);
         if scale == 0 {
             return format!("{sign}{digits}");
@@ -976,7 +1211,7 @@ fn write_json(node: &Node, out: &mut String) -> Result<(), KafkaError> {
     Ok(())
 }
 
-impl Node {
+impl Node<'_> {
     #[cfg(test)]
     fn is_null(&self) -> bool {
         matches!(self, Node::Missing | Node::Null)
@@ -1030,18 +1265,18 @@ impl Node {
     ///
     /// Behavior: JsonNodeUtil#getString; `asText` of the value nodes, `toString` of the
     /// containers
-    pub fn text(&self) -> Result<Option<String>, KafkaError> {
+    pub fn text(&self) -> Result<Option<Cow<'_, str>>, KafkaError> {
         Ok(Some(match self {
             Node::Missing | Node::Null => return Ok(None),
-            Node::Bool(value) => value.to_string(),
-            Node::Integer(value) => value.text(),
-            Node::Decimal(value) => value.text(),
+            Node::Bool(value) => Cow::Borrowed(if *value { "true" } else { "false" }),
+            Node::Integer(value) => Cow::Owned(value.text()),
+            Node::Decimal(value) => Cow::Owned(value.text()),
             Node::Text(text) if text.unpaired => return Err(unpaired(text)),
-            Node::Text(text) => text.value.clone(),
+            Node::Text(text) => Cow::Borrowed(&*text.value),
             Node::Array(_) | Node::Object(_) => {
                 let mut out = String::new();
                 write_json(self, &mut out)?;
-                out
+                Cow::Owned(out)
             }
         }))
     }
@@ -1056,7 +1291,7 @@ impl Node {
         let text = match self {
             // The failure names the text Java would print, with U+FFFD for what Java has
             // as a lone surrogate.
-            Node::Text(text) => Some(text.value.clone()),
+            Node::Text(text) => Some(Cow::Borrowed(&*text.value)),
             other => other.text()?,
         };
         let Some(text) = text else {
@@ -1110,7 +1345,7 @@ impl Node {
             Node::Decimal(value) => value.text(),
             Node::Bool(value) => value.to_string(),
             Node::Text(text) if text.unpaired => return Err(unpaired(text)),
-            Node::Text(text) => text.value.clone(),
+            Node::Text(text) => text.value.to_string(),
             Node::Array(_) | Node::Object(_) => String::new(),
         };
         parse_instant(&text)
@@ -1121,14 +1356,93 @@ impl Node {
 mod tests {
     use super::*;
 
-    fn field(record: &str, name: &str) -> Node {
-        Pointer::compile(&Pointer::field(name))
-            .at(&parse(record).unwrap())
-            .clone()
+    /// The field `name` of `record`, read whole and read with only what the pointer to the
+    /// field leads to kept, which must find the same node.
+    fn field(record: &str, name: &str) -> Node<'static> {
+        let pointer = Pointer::compile(&Pointer::field(name));
+        let whole = parse(record).unwrap();
+        let kept = parse_paths(record, &Paths::of([&pointer])).unwrap();
+        assert_eq!(pointer.at(&kept), pointer.at(&whole), "{record}");
+        pointer.at(&whole).clone().into_owned()
     }
 
-    fn value(json: &str) -> Node {
+    fn value(json: &str) -> Node<'static> {
         field(&format!("{{\"v\": {json}}}"), "v")
+    }
+
+    /// A tree read with only the parts some pointers lead to kept answers each pointer as
+    /// the whole tree does, a repeated field and array positions among them, and fails as
+    /// the whole one does on what it leaves out.
+    #[test]
+    fn a_tree_of_the_parts_pointers_lead_to_answers_them_as_the_whole_one() {
+        let record = r#"{"a": [10, {"x": 1}, [2, 3]], "b": {"c": {"d": 1.50, "e": "t"}},
+            "skip": {"deep": [1, {"q": "\u0041"}]}, "b": {"c": {"d": -7}, "f": true},
+            "0": "zero", "s": "x\ny"}"#;
+        let texts = [
+            "/a",
+            "/a/0",
+            "/a/1/x",
+            "/a/2/1",
+            "/a/01",
+            "/a/3",
+            "/b/c/d",
+            "/b/c",
+            "/b/f",
+            "/0",
+            "/s",
+            "/skip/deep/1/q",
+            "/missing",
+            "",
+        ];
+        let pointers: Vec<Pointer> = texts.iter().map(|text| Pointer::compile(text)).collect();
+        let whole = parse(record).unwrap();
+        for some in [
+            &pointers[..],
+            &pointers[1..3],
+            &pointers[6..7],
+            &pointers[13..],
+        ] {
+            let kept = parse_paths(record, &Paths::of(some)).unwrap();
+            for pointer in some {
+                assert_eq!(pointer.at(&kept), pointer.at(&whole), "{}", pointer.text());
+            }
+        }
+        let field_d = Pointer::compile("/b/c/d");
+        let kept = parse_paths(record, &Paths::of([&field_d])).unwrap();
+        assert_eq!(field_d.at(&kept).as_int(), Some(-7));
+        // Only the field the pointer finds is kept.
+        let Node::Object(fields) = &kept else {
+            panic!("an object")
+        };
+        assert_eq!(fields.len(), 1);
+        for bad in [
+            r#"{"skip": [1 2], "a": 1}"#,
+            r#"{"skip": {"x": 01}, "a": 1}"#,
+            r#"{"a": 1, "skip": "\q"}"#,
+        ] {
+            let whole = parse(bad).unwrap_err().to_string();
+            let kept = parse_paths(bad, &Paths::of([&Pointer::compile("/a")]));
+            assert_eq!(kept.unwrap_err().to_string(), whole, "{bad}");
+        }
+    }
+
+    /// The numbers read from the JSON as written: zero has no sign, a value that rounds
+    /// to zero keeps its own, and the long range ends where Java's does.
+    #[test]
+    fn numbers_are_read_from_their_text_with_the_sign_java_gives() {
+        let bits = |json: &str| value(json).as_double().unwrap().to_bits();
+        assert_eq!(bits("-0.0"), 0.0f64.to_bits());
+        assert_eq!(bits("-0e7"), 0.0f64.to_bits());
+        assert_eq!(bits("-0"), 0.0f64.to_bits());
+        assert_eq!(bits("-1e-400"), (-0.0f64).to_bits());
+        assert_eq!(bits("-12.5e-1"), (-1.25f64).to_bits());
+        assert_eq!(bits("0.1"), 0.1f64.to_bits());
+        let long = |json: &str| value(json).exact_long();
+        assert_eq!(long("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(long("9223372036854775807"), Some(i64::MAX));
+        assert_eq!(long("-9223372036854775809"), None);
+        assert_eq!(long("18446744073709551616"), None);
+        assert_eq!(value("-0.0012e3").as_long(), Some(-1));
     }
 
     #[test]

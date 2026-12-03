@@ -88,12 +88,22 @@ const PASSED: &[Passed] = &[
 /// Where a Java consumer's default is not librdkafka's.
 ///
 /// Behavior: org.apache.kafka.clients.consumer.ConsumerConfig, the defaults of
-/// `isolation.level`, `allow.auto.create.topics`, `check.crcs` and `request.timeout.ms`
+/// `isolation.level`, `allow.auto.create.topics`, `check.crcs` and `request.timeout.ms`;
+/// and org.apache.kafka.clients.consumer.internals.AbstractFetch#prepareFetchRequests for
+/// `fetch.queue.backoff.ms`
 const JAVA_DEFAULTS: &[(&str, &str)] = &[
     ("isolation.level", "read_uncommitted"),
     ("allow.auto.create.topics", "true"),
     ("check.crcs", "true"),
     ("socket.timeout.ms", "30000"),
+    // Not a Java property. librdkafka stops fetching a partition while it holds
+    // `queued.min.messages` of its records not yet polled, and looks again only after this
+    // pause, 1 s by default: a consumer that keeps up then waits for a second, which
+    // halved the rate of a large topic. Java's consumer asks for more of a partition on
+    // the first poll after what it fetched has been read (`AbstractFetch#prepareFetchRequests`
+    // skips only the partitions with records buffered), with no pause, so the pause here
+    // is short enough not to be felt (docs/KAFKA.md, "Consumer properties").
+    ("fetch.queue.backoff.ms", "10"),
 ];
 
 /// The group librdkafka is given when the properties name none. librdkafka assigns
@@ -478,6 +488,7 @@ mod tests {
             ("check.crcs", "true"),
             ("enable.auto.commit", "false"),
             ("enable.auto.offset.store", "false"),
+            ("fetch.queue.backoff.ms", "10"),
             ("fetch.wait.max.ms", "100"),
             ("group.id", NO_GROUP),
             ("isolation.level", "read_uncommitted"),

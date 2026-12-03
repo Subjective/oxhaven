@@ -97,7 +97,9 @@ Since task 7.4.3 (`tasks/7.4.3-kafka-json.md`). Java parses each record with Jac
 a tree, set to read a number with a fraction or exponent as an exact `BigDecimal`, finds
 each column's node with a JSON pointer, and converts it with the node's `asInt`,
 `asLong`, `asDouble`, `asText` or `toString`. These coerce, and the port keeps that
-(`src/json.rs`, which reads the record into the same tree):
+(`src/json.rs`, which reads the record into the same tree; since task 16.4 the tree keeps
+only the parts the columns' pointers lead to, borrows its text from the record, and the
+rest of the record is still read and checked as Jackson reads it):
 
 | Column | Integer | Number with a fraction or exponent | `true` / `false` | Text | Object or array | `null` or missing |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -367,6 +369,7 @@ so the properties are translated (`src/config.rs`):
 | `max.poll.records` | the most records one poll returns (500); checked as Java checks it |
 | `default.api.timeout.ms` | how long finding the partitions and the offsets may take (60 seconds); an unreachable broker fails the call after it, as in Java |
 | `isolation.level`, `allow.auto.create.topics`, `check.crcs`, `request.timeout.ms` left out | set to Java's defaults (`read_uncommitted`, `true`, `true`, 30 seconds), which are not librdkafka's |
+| (none) | librdkafka's `fetch.queue.backoff.ms` is 10 ms, not its default of 1 s. librdkafka stops fetching a partition while `queued.min.messages` of its records wait to be polled and looks again after that pause; Java's consumer fetches a partition again at the first poll after its records were read, so with 1 s a consumer that kept up waited for a second at a time, and a large topic loaded at half the rate |
 | `security.protocol`, `ssl.*`, `sasl.*` | translated, or refused by name: "TLS and SASL" |
 | `auto.offset.reset=by_duration:...` | refused by name |
 | `key.deserializer`, `value.deserializer`, `deephaven.*` | read by the specs and the table, as before |

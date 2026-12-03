@@ -7,6 +7,7 @@
 //! - [`sentinel`]: Java's sentinel null values and conversion to and from validity bits.
 //! - [`tables`]: the tables that the cells of a column of tables name.
 
+mod appended;
 pub mod bits;
 pub mod decimal;
 mod flat;

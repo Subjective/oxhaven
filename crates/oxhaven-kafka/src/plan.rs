@@ -3,10 +3,14 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, Int8Builder, ListBuilder, StringArray, TimestampNanosecondArray, UInt16Array,
+    ArrayRef, BooleanBuilder, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
+    Int8Builder, ListBuilder, PrimitiveBuilder, StringBuilder, TimestampNanosecondArray,
+    TimestampNanosecondBuilder,
 };
 use arrow::datatypes::Field;
+use arrow::datatypes::{
+    Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type,
+};
 use oxhaven_contracts::schema::{ColumnDefinition, ColumnType, TableClass, TableDefinition};
 
 use crate::avro_spec::{self, AvroColumn, AvroSchema, AvroSide};
@@ -566,17 +570,23 @@ impl Plan {
     ///
     /// Behavior: io.deephaven.kafka.ingest.KafkaStreamPublisher#consumeRecords
     pub fn decode(&self, records: &[Record], received: i64) -> Result<Vec<ArrayRef>, KafkaError> {
-        let documents = |side: Side| -> Result<Vec<Node>, KafkaError> {
+        let documents = |side: Side| -> Result<Vec<Node<'_>>, KafkaError> {
+            let pointers = (self.cells.iter()).flat_map(|cells| match cells {
+                Cells::Json(s, pointers) if *s == side => pointers.as_slice(),
+                _ => &[],
+            });
+            let paths = json::Paths::of(pointers);
             let used = |cells: &Cells| matches!(cells, Cells::Json(s, _) if *s == side);
             if !self.cells.iter().any(used) {
                 return Ok(Vec::new());
             }
-            let parse = |record: &Record| match side.bytes(record) {
+            let parse = |record| match side.bytes(record) {
                 // Behavior: JsonNodeUtil#makeJsonNode is given null and Jackson refuses it.
                 None => Err(KafkaError::Record(
                     "java.lang.IllegalArgumentException: argument \"content\" is null".to_owned(),
                 )),
-                Some(bytes) => json::parse(&utf8(bytes)?),
+                // Only what the pointers find is kept of each record.
+                Some(bytes) => json::parse_paths(utf8(bytes)?, &paths),
             };
             records.iter().map(parse).collect()
         };
@@ -734,8 +744,8 @@ fn common_column(
     })
 }
 
-fn utf8(bytes: &[u8]) -> Result<String, KafkaError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
+fn utf8(bytes: &[u8]) -> Result<&str, KafkaError> {
+    std::str::from_utf8(bytes).map_err(|_| {
         not_ported(
             "org.apache.kafka.common.serialization.StringDeserializer#deserialize",
             "bytes that are not UTF-8",
@@ -767,11 +777,15 @@ fn simple_cells(
     }
     Ok(match column_type {
         ColumnType::String => {
-            let cells: Vec<Option<String>> = records
+            let bytes = records
                 .iter()
-                .map(|record| side.bytes(record).map(utf8).transpose())
-                .collect::<Result<_, _>>()?;
-            Arc::new(StringArray::from(cells))
+                .filter_map(|record| side.bytes(record))
+                .map(<[u8]>::len);
+            let mut cells = StringBuilder::with_capacity(records.len(), bytes.sum());
+            for record in records {
+                cells.append_option(side.bytes(record).map(utf8).transpose()?);
+            }
+            Arc::new(cells.finish())
         }
         ColumnType::Short => numbers!(Int16Array, i16, i16::MIN),
         ColumnType::Int => numbers!(Int32Array, i32, i32::MIN),
@@ -809,46 +823,58 @@ fn simple_cells(
 fn json_cells(
     column_type: &ColumnType,
     pointer: &Pointer,
-    documents: &[Node],
+    documents: &[Node<'_>],
 ) -> Result<ArrayRef, KafkaError> {
     let nodes = documents.iter().map(|document| pointer.at(document));
+    let rows = documents.len();
     macro_rules! cells {
-        ($array:ty, $convert:expr) => {{
-            let cells = nodes
-                .map($convert)
-                .collect::<Result<Vec<_>, KafkaError>>()?;
-            Arc::new(<$array>::from(cells)) as ArrayRef
+        ($builder:expr, $convert:expr) => {{
+            let mut cells = $builder;
+            for node in nodes {
+                cells.append_option($convert(node)?);
+            }
+            Arc::new(cells.finish()) as ArrayRef
         }};
+    }
+    macro_rules! numbers {
+        ($type:ty, $convert:expr) => {
+            cells!(
+                PrimitiveBuilder::<$type>::with_capacity(rows),
+                |node: &Node| { Ok::<_, KafkaError>($convert(node)) }
+            )
+        };
     }
     // The cast keeps the low bits, and the type's null value is a null.
     Ok(match column_type {
-        ColumnType::Boolean => cells!(BooleanArray, |node: &Node| node.boolean(pointer)),
-        ColumnType::Byte => cells!(Int8Array, |node: &Node| {
-            Ok(node.as_int().map(|v| v as i8).filter(|v| *v != i8::MIN))
+        ColumnType::Boolean => cells!(BooleanBuilder::with_capacity(rows), |node: &Node| node
+            .boolean(pointer)),
+        ColumnType::Byte => numbers!(Int8Type, |node: &Node| {
+            node.as_int().map(|v| v as i8).filter(|v| *v != i8::MIN)
         }),
-        ColumnType::Short => cells!(Int16Array, |node: &Node| {
-            Ok(node.as_int().map(|v| v as i16).filter(|v| *v != i16::MIN))
+        ColumnType::Short => numbers!(Int16Type, |node: &Node| {
+            node.as_int().map(|v| v as i16).filter(|v| *v != i16::MIN)
         }),
-        ColumnType::Int => cells!(Int32Array, |node: &Node| {
-            Ok(node.as_int().filter(|v| *v != i32::MIN))
+        ColumnType::Int => numbers!(Int32Type, |node: &Node| {
+            node.as_int().filter(|v| *v != i32::MIN)
         }),
-        ColumnType::Long => cells!(Int64Array, |node: &Node| {
-            Ok(node.as_long().filter(|v| *v != i64::MIN))
+        ColumnType::Long => numbers!(Int64Type, |node: &Node| {
+            node.as_long().filter(|v| *v != i64::MIN)
         }),
-        ColumnType::Float => cells!(Float32Array, |node: &Node| {
-            Ok(node
-                .as_double()
+        ColumnType::Float => numbers!(Float32Type, |node: &Node| {
+            node.as_double()
                 .map(|v| v as f32)
-                .filter(|v| *v != -f32::MAX))
+                .filter(|v| *v != -f32::MAX)
         }),
-        ColumnType::Double => cells!(Float64Array, |node: &Node| {
-            Ok(node.as_double().filter(|v| *v != -f64::MAX))
+        ColumnType::Double => numbers!(Float64Type, |node: &Node| {
+            node.as_double().filter(|v| *v != -f64::MAX)
         }),
-        ColumnType::Char => cells!(UInt16Array, |node: &Node| Ok(node.char())),
-        ColumnType::String => cells!(StringArray, |node: &Node| node.text()),
+        ColumnType::Char => numbers!(UInt16Type, Node::char),
+        ColumnType::String => {
+            cells!(StringBuilder::with_capacity(rows, 8 * rows), Node::text)
+        }
         ColumnType::Instant => {
-            let cells = nodes.map(Node::instant).collect::<Result<Vec<_>, _>>()?;
-            instants(cells)
+            let cells = TimestampNanosecondBuilder::with_capacity(rows).with_timezone("UTC");
+            cells!(cells, Node::instant)
         }
         other => unreachable!("Plan::new admits no JSON column of type {other:?}"),
     })

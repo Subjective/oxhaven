@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use std::borrow::Cow;
+
 use crate::json::{self, Node};
 
 /// A type of a schema, with what Java's `toString` writes of it.
@@ -15,15 +17,15 @@ pub(crate) enum Ty {
     /// A primitive type, with its properties (`logicalType` among them).
     Primitive {
         name: String,
-        props: Vec<(String, Node)>,
+        props: Vec<(String, Node<'static>)>,
     },
     Array {
         items: Box<Ty>,
-        props: Vec<(String, Node)>,
+        props: Vec<(String, Node<'static>)>,
     },
     Map {
         values: Box<Ty>,
-        props: Vec<(String, Node)>,
+        props: Vec<(String, Node<'static>)>,
     },
     Union(Vec<Ty>),
     /// A named type, by its full name: its definition is in [`Text::named`].
@@ -35,10 +37,10 @@ pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) ty: Ty,
     doc: Option<String>,
-    default: Option<Node>,
+    default: Option<Node<'static>>,
     order: Option<String>,
     aliases: Vec<String>,
-    props: Vec<(String, Node)>,
+    props: Vec<(String, Node<'static>)>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -52,7 +54,7 @@ pub(crate) enum Kind {
         default: Option<String>,
     },
     Fixed {
-        size: Node,
+        size: Node<'static>,
     },
 }
 
@@ -63,7 +65,7 @@ pub(crate) struct Named {
     pub(crate) space: Option<String>,
     doc: Option<String>,
     aliases: Vec<String>,
-    props: Vec<(String, Node)>,
+    props: Vec<(String, Node<'static>)>,
     pub(crate) kind: Kind,
 }
 
@@ -104,11 +106,11 @@ fn texts(node: Option<&Node>) -> Vec<String> {
     }
 }
 
-fn props(fields: &[(String, Node)], reserved: &[&str]) -> Vec<(String, Node)> {
+fn props(fields: &[(Cow<'_, str>, Node<'_>)], reserved: &[&str]) -> Vec<(String, Node<'static>)> {
     fields
         .iter()
-        .filter(|(name, _)| !reserved.contains(&name.as_str()))
-        .cloned()
+        .filter(|(name, _)| !reserved.contains(&name.as_ref()))
+        .map(|(name, value)| (name.to_string(), value.clone().into_owned()))
         .collect()
 }
 
@@ -433,7 +435,7 @@ fn read_ty(node: &Node, space: Option<&str>, named: &mut HashMap<String, Named>)
 
 fn read_named(
     node: &Node,
-    fields: &[(String, Node)],
+    fields: &[(Cow<'_, str>, Node<'_>)],
     word: &str,
     space: Option<&str>,
     named: &mut HashMap<String, Named>,
@@ -466,7 +468,10 @@ fn read_named(
         "fixed" => {
             entry.props = props(fields, &RESERVED);
             entry.kind = Kind::Fixed {
-                size: node.get("size").cloned().unwrap_or(Node::Null),
+                size: node
+                    .get("size")
+                    .cloned()
+                    .map_or(Node::Null, Node::into_owned),
             };
             named.insert(full_name.clone(), entry);
         }
@@ -492,7 +497,7 @@ fn read_named(
                             named,
                         ),
                         doc: text_of(item.get("doc")),
-                        default: item.get("default").cloned(),
+                        default: item.get("default").cloned().map(Node::into_owned),
                         order: text_of(item.get("order")).filter(|o| o != "ascending"),
                         aliases: texts(item.get("aliases")),
                         props: props(attributes, &FIELD_RESERVED),
