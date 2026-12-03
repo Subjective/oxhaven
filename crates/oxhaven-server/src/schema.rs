@@ -16,7 +16,7 @@ use oxhaven_contracts::schema::{ColumnType, TableClass, TableDefinition};
 use oxhaven_contracts::table::{Table, TableAttributes};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 /// Prefix of every Deephaven metadata key. `BarrageUtil.ATTR_DH_PREFIX`.
 pub const METADATA_PREFIX: &str = "deephaven:";
@@ -113,15 +113,56 @@ pub struct PreviewColumn {
     pub description: String,
 }
 
+/// Values kept beside tables, which have no place for them, found by the table's address
+/// and forgotten once the table is dropped.
+pub(crate) struct BesideTables<V> {
+    by_address: HashMap<usize, (Weak<dyn Table>, V)>,
+    /// The number of entries after the last time dropped tables were forgotten.
+    kept: usize,
+}
+
+fn address_of(table: &dyn Table) -> usize {
+    (table as *const dyn Table).cast::<()>() as usize
+}
+
+impl<V: Clone> BesideTables<V> {
+    pub(crate) fn new() -> Self {
+        Self {
+            by_address: HashMap::new(),
+            kept: 0,
+        }
+    }
+
+    /// Keeps `value` beside `table`.
+    pub(crate) fn insert(&mut self, table: &Arc<dyn Table>, value: V) {
+        // Dropped tables are forgotten whenever the entries have doubled since the last
+        // time, which keeps the work per insertion constant on average.
+        if self.by_address.len() >= 2 * self.kept.max(8) {
+            self.by_address
+                .retain(|_, (table, _)| table.strong_count() > 0);
+            self.kept = self.by_address.len();
+        }
+        // An entry at this address is of a dropped table, whose address `table` now has.
+        self.by_address
+            .insert(address_of(table.as_ref()), (Arc::downgrade(table), value));
+    }
+
+    /// The value kept beside `table`, if any.
+    pub(crate) fn get(&self, table: &dyn Table) -> Option<V> {
+        let address = address_of(table);
+        let (candidate, value) = self.by_address.get(&address)?;
+        // a dropped table's address may belong to another table by now
+        let live = candidate.upgrade()?;
+        (address_of(live.as_ref()) == address).then(|| value.clone())
+    }
+}
+
 /// The preview columns of tables, by the table that has them.
 ///
 /// Java keeps the class in the column definition and the description in a table
-/// attribute. A table here has no place for either, so they are kept beside the table,
-/// found by the table's address, and forgotten when the table is dropped.
-static PREVIEWS: Mutex<Vec<TablePreviews>> = Mutex::new(Vec::new());
-
-/// A table and its preview columns.
-type TablePreviews = (Weak<dyn Table>, HashMap<String, PreviewColumn>);
+/// attribute. A table here has no place for either, so they are kept beside the table.
+static PREVIEWS: LazyLock<Mutex<BesideTables<HashMap<String, PreviewColumn>>>> =
+    LazyLock::new(|| Mutex::new(BesideTables::new()));
 
 /// Remembers that these columns of `table` are previews.
 ///
@@ -129,23 +170,15 @@ type TablePreviews = (Weak<dyn Table>, HashMap<String, PreviewColumn>);
 /// (the column types of its `updateView`, and the `COLUMN_DESCRIPTIONS_ATTRIBUTE` it sets)
 pub fn remember_previews(table: &Arc<dyn Table>, previews: HashMap<String, PreviewColumn>) {
     let mut all = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
-    all.retain(|(table, _)| table.strong_count() > 0);
-    all.push((Arc::downgrade(table), previews));
+    all.insert(table, previews);
 }
 
 /// The preview columns of `table`; none for a table that is not the result of
 /// `ApplyPreviewColumns`. A table derived from such a result has none either: in Java its
 /// columns keep their class and lose their description.
 pub fn previews_of(table: &dyn Table) -> HashMap<String, PreviewColumn> {
-    let wanted: *const () = (table as *const dyn Table).cast();
     let all = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
-    all.iter()
-        .find_map(|(candidate, previews)| {
-            // a dropped table's address may belong to another table by now
-            let live = candidate.upgrade()?;
-            (Arc::as_ptr(&live).cast::<()>() == wanted).then(|| previews.clone())
-        })
-        .unwrap_or_default()
+    all.get(table).unwrap_or_default()
 }
 
 /// Field metadata key holding the Java class name of the elements of an array or vector
@@ -576,6 +609,32 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn values_beside_tables_are_found_by_their_table_and_forgotten_with_it() {
+        let table = |rows| -> Arc<dyn Table> { oxhaven_engine::table::empty_table(rows) };
+        let mut beside = BesideTables::new();
+        let kept = table(1);
+        beside.insert(&kept, "kept");
+        assert_eq!(beside.get(kept.as_ref()), Some("kept"));
+        assert_eq!(beside.get(table(2).as_ref()), None);
+        // many tables come and go: their entries do not pile up
+        for rows in 0..1000 {
+            let gone = table(rows);
+            beside.insert(&gone, "gone");
+            assert_eq!(beside.get(gone.as_ref()), Some("gone"));
+        }
+        assert!(beside.by_address.len() <= 16, "{}", beside.by_address.len());
+        assert_eq!(beside.get(kept.as_ref()), Some("kept"));
+        // a dropped table's value is not found for whatever is at its address later
+        let address = address_of(kept.as_ref());
+        drop(kept);
+        assert!(beside.by_address.contains_key(&address));
+        let later = table(3);
+        if address_of(later.as_ref()) == address {
+            assert_eq!(beside.get(later.as_ref()), None);
+        }
     }
 
     /// What Java 42.9 declared for formula columns of the other `java.time` types:

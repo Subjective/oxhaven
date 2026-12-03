@@ -1,28 +1,21 @@
 //! The schema a client is sent for a table, and a consistent copy of the table's data.
 
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::{Field, Schema};
 use oxhaven_contracts::graph::locked;
 use oxhaven_contracts::table::{Table, TableFailure};
 
-use crate::schema::table_schema;
+use crate::schema::{table_schema, BesideTables};
 use crate::wire_columns::WireColumn;
 
 /// The schemas clients uploaded, by the table made from each.
 ///
 /// Java keeps the uploaded schema as the table attribute `BarrageSchema`. A table here has
-/// no place for it, so it is kept beside the table, found by the table's address, and
-/// forgotten when the table is dropped.
-static UPLOADED: Mutex<Vec<Uploaded>> = Mutex::new(Vec::new());
-
-/// A table and the schema it was uploaded with.
-type Uploaded = (Weak<dyn Table>, Arc<Schema>);
-
-fn address(table: *const dyn Table) -> *const () {
-    table.cast()
-}
+/// no place for it, so it is kept beside the table.
+static UPLOADED: LazyLock<Mutex<BesideTables<Arc<Schema>>>> =
+    LazyLock::new(|| Mutex::new(BesideTables::new()));
 
 /// Remembers that `table` was made from data a client sent with `schema`.
 ///
@@ -30,17 +23,12 @@ fn address(table: *const dyn Table) -> *const () {
 /// `BARRAGE_SCHEMA_ATTRIBUTE` it sets)
 pub(super) fn remember_uploaded(table: &Arc<dyn Table>, schema: Schema) {
     let mut uploaded = UPLOADED.lock().unwrap_or_else(PoisonError::into_inner);
-    uploaded.retain(|(table, _)| table.strong_count() > 0);
-    uploaded.push((Arc::downgrade(table), Arc::new(schema)));
+    uploaded.insert(table, Arc::new(schema));
 }
 
 fn uploaded_schema(table: &Arc<dyn Table>) -> Option<Arc<Schema>> {
     let uploaded = UPLOADED.lock().unwrap_or_else(PoisonError::into_inner);
-    uploaded.iter().find_map(|(candidate, schema)| {
-        // a dropped table's address may belong to another table by now
-        let live = candidate.upgrade()?;
-        (address(Arc::as_ptr(&live)) == address(Arc::as_ptr(table))).then(|| schema.clone())
-    })
+    uploaded.get(table.as_ref())
 }
 
 /// The schema a client is sent for `table`: for `GetSchema`, `GetFlightInfo` and the first
