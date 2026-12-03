@@ -1,0 +1,74 @@
+[
+ {
+  "server": "java",
+  "case": "count_long_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 484.8,
+  "heap_per_group": 111.9
+ },
+ {
+  "server": "java",
+  "case": "count_string_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 464.7,
+  "heap_per_group": 143.1
+ },
+ {
+  "server": "java",
+  "case": "last_long",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 506.9,
+  "heap_per_group": 120.2
+ },
+ {
+  "server": "java",
+  "case": "last_double",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 496.9,
+  "heap_per_group": 119.7
+ },
+ {
+  "server": "java",
+  "case": "last_string",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 534.2,
+  "heap_per_group": 138.6
+ },
+ {
+  "server": "java",
+  "case": "last_all",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 552.8,
+  "heap_per_group": 177.0
+ },
+ {
+  "server": "java",
+  "case": "first_all",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 499.2,
+  "heap_per_group": 148.4
+ },
+ {
+  "server": "java",
+  "case": "last_all_string_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 597.5,
+  "heap_per_group": 205.5
+ },
+ {
+  "server": "java",
+  "case": "none",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 469.1,
+  "heap_per_group": 35.7
+ }
+]

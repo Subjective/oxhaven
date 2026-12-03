@@ -356,3 +356,43 @@ Known leftovers: an upload peaks at about twice the table during the final join;
 `datetime64` columns build one value at a time; Parquet has no page index and opens every file
 of a directory with `_metadata`; the parallel gather of a column still builds a list of row
 numbers; string results of formulas computed in pieces are joined with one copy.
+
+## Task 17: aggregations of blink tables
+
+`bench/agg_memory.py` measures what `count_by`, `last_by` and `first_by` of a blink table hold
+per group: it publishes 3 batches of 1,000,000 rows, every key once per batch, through
+`table_publisher` into an aggregation, and compares the server's memory after with before. For
+Java it also reports the growth of the used heap after `System.gc()`, which is what the live
+objects take; Java's resident memory includes the garbage the JVM has not given back.
+`crates/oxhaven-engine/examples/blink-agg-memory.rs` measures the same in the engine with an
+allocator that counts bytes, so Oxhaven's figures there are exact. Below, bytes per group, with
+what a blink table of these columns holds by itself (45 bytes in the engine, 36 in Java's heap)
+taken off. `K` is a long key, `Sym` a string key; the values are a long, a double and a string.
+
+| aggregation | Java heap | Oxhaven before | after 17.1 | after 17.2 | after 17.3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `count_by` by `K` | 76 | 166 | 166 | 130 | 105 |
+| `last_by` by `K`, the long | 85 | 199 | 166 | 130 | 105 |
+| `last_by` by `K`, the string | 103 | 224 | 166 | 130 | 105 |
+| `last_by` by `K`, all three | 141 | 462 | 320 | 213 | 171 |
+| `first_by` by `K`, all three | 113 | 307 | 165 | 165 | 123 |
+| `last_by` by `Sym`, all three | 170 | 482 | 339 | 233 | 191 |
+
+Through the servers (`bench/results/2026-12-03-agg-memory-*.json`), the growth of resident
+memory per group, without anything taken off:
+
+| aggregation | Java heap | Java resident | Oxhaven before | after 17.3 |
+| --- | ---: | ---: | ---: | ---: |
+| `count_by` by `K` | 112 | 485 | 239 | 172 |
+| `last_by` by `K`, all three | 177 | 553 | 554 | 252 |
+| `first_by` by `K`, all three | 148 | 499 | 378 | 192 |
+| `last_by` by `Sym`, all three | 206 | 598 | 568 | 279 |
+
+Before task 17, each first or last column kept every value again as a 32-byte value of any type
+with a row key, and a string as an allocation of its own (17.1); each result column kept its
+previous values in a hash map that stayed at the size of the largest cycle, and the values of
+two earlier cycles until a compaction (17.2); and the lists of slots a cycle touched stayed at
+that size between cycles (17.3). What is left per group is the key hash table (about 40 bytes),
+a place of 8 bytes and the value for each result column, the copy of the places a cycle's
+writes keep for previous values, the row each group shows (8 bytes for all first or all last
+columns), and the group's row count.

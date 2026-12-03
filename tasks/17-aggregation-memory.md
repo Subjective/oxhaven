@@ -1,6 +1,6 @@
 # 17 Aggregation memory on blink tables
 
-- **Status:** in progress
+- **Status:** in review
 - **Branch:** `claude/project-thread-y7k0l2` (one pull request at a time)
 - **Needs:** 16
 - **Owns:** `crates/oxhaven-engine/src/ops/agg/`, `bench/agg_memory.py`, `docs/LOAD.md`
