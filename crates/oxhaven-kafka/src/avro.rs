@@ -53,7 +53,7 @@ pub(crate) struct Field {
     pub(crate) name: String,
     pub(crate) aliases: Vec<String>,
     pub(crate) ty: Ty,
-    pub(crate) default: Option<Node>,
+    pub(crate) default: Option<Node<'static>>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -587,7 +587,7 @@ impl SchemaParser {
                     .collect(),
                 _ => Vec::new(),
             };
-            let default = item.get("default").cloned();
+            let default = item.get("default").cloned().map(Node::into_owned);
             fields.push(Field {
                 name: name.to_owned(),
                 aliases,
@@ -1256,7 +1256,7 @@ fn default_value(schema: &Schema, ty: &Ty, node: &Node) -> Result<Value, Failure
             Node::Object(fields) => Value::Map(
                 fields
                     .iter()
-                    .map(|(k, v)| Ok((k.clone(), default_value(schema, inner, v)?)))
+                    .map(|(k, v)| Ok((k.to_string(), default_value(schema, inner, v)?)))
                     .collect::<Result<_, Failure>>()?,
             ),
             _ => return Err(bad()),

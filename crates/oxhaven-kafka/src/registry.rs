@@ -30,7 +30,7 @@ pub(crate) struct Registry {
     /// metadata of a subject, schemas by id and versions, so the key and the value of one
     /// subject ask once (probe key_both); for an Avro schema the latest metadata and
     /// schemas by id.
-    answers: Mutex<HashMap<String, Node>>,
+    answers: Mutex<HashMap<String, Node<'static>>>,
 }
 
 /// Why a call to the registry failed: what the registry answered, or why it could not be
@@ -126,12 +126,17 @@ impl Registry {
     /// over to the next URL when one cannot be reached.
     ///
     /// Behavior: io.confluent.kafka.schemaregistry.client.rest.RestService#httpRequest
-    fn get(&self, path: &str) -> Result<Node, CallFailure> {
+    fn get(&self, path: &str) -> Result<Node<'static>, CallFailure> {
         self.call("GET", path, None)
     }
 
     /// Sends `method` to `path` at the first URL that answers.
-    fn call(&self, method: &str, path: &str, body: Option<&str>) -> Result<Node, CallFailure> {
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<Node<'static>, CallFailure> {
         let mut last = CallFailure("java.net.ConnectException: no URL".to_owned());
         for url in &self.urls {
             let (authority, prefix) = match url {
@@ -294,13 +299,13 @@ impl Registry {
     }
 
     /// GETs `path` once per registry.
-    fn cached(&self, path: &str) -> Result<Node, CallFailure> {
+    fn cached(&self, path: &str) -> Result<Node<'static>, CallFailure> {
         if let Some(node) = self.answers.lock().expect("not poisoned").get(path) {
             return Ok(node.clone());
         }
         let node = self.get(path)?;
         let mut answers = self.answers.lock().expect("not poisoned");
-        answers.insert(path.to_owned(), node.clone());
+        answers.insert(path.to_owned(), node.clone().into_owned());
         Ok(node)
     }
 
@@ -442,11 +447,11 @@ fn encode(segment: &str) -> String {
 /// registry's message and error code.
 ///
 /// Behavior: io.confluent.kafka.schemaregistry.client.rest.RestService#sendHttpRequest
-fn answer(status: u16, body: &[u8]) -> Result<Node, CallFailure> {
+fn answer(status: u16, body: &[u8]) -> Result<Node<'static>, CallFailure> {
     let text = String::from_utf8_lossy(body);
     let node = json::parse(&text).ok();
     if (200..300).contains(&status) {
-        return node.ok_or_else(|| {
+        return node.map(Node::into_owned).ok_or_else(|| {
             CallFailure(format!(
                 "{REST}: the registry's answer is not JSON; error code: 50005"
             ))

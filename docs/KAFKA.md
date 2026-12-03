@@ -97,7 +97,9 @@ Since task 7.4.3 (`tasks/7.4.3-kafka-json.md`). Java parses each record with Jac
 a tree, set to read a number with a fraction or exponent as an exact `BigDecimal`, finds
 each column's node with a JSON pointer, and converts it with the node's `asInt`,
 `asLong`, `asDouble`, `asText` or `toString`. These coerce, and the port keeps that
-(`src/json.rs`, which reads the record into the same tree):
+(`src/json.rs`, which reads the record into the same tree; since task 16.4 the tree keeps
+only the parts the columns' pointers lead to, borrows its text from the record, and the
+rest of the record is still read and checked as Jackson reads it):
 
 | Column | Integer | Number with a fraction or exponent | `true` / `false` | Text | Object or array | `null` or missing |
 | --- | --- | --- | --- | --- | --- | --- |
