@@ -144,6 +144,12 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
         Case("to_pandas", "from deephaven import empty_table\nfrom deephaven import pandas as dhpd\n"
              f"t = empty_table({n}).update({formulas!r})",
              "df = dhpd.to_pandas(t)"),
+        Case("to_pandas_numpy", "from deephaven import empty_table\nfrom deephaven import pandas as dhpd\n"
+             f"t = empty_table({n}).update({formulas!r})",
+             "df = dhpd.to_pandas(t, dtype_backend=None)"),
+        Case("to_numpy", "from deephaven import empty_table\nfrom deephaven import numpy as dhnp\n"
+             f"t = empty_table({n}).update({formulas!r})",
+             'a = dhnp.to_numpy(t, ["K10", "K10k", "A"])'),
         Case("read_csv", "from deephaven import read_csv", f"t = read_csv({csv_path!r})"),
         Case("read_parquet", "from deephaven import parquet", f"t = parquet.read({pq_path!r})"),
         Case("read_parquet_select", "from deephaven import parquet",

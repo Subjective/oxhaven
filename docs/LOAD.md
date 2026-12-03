@@ -27,6 +27,8 @@ written as an 83 MB CSV file and a Parquet file by pyarrow.
 | `new_table_numpy` | `new_table` of `long_col`, `int_col`, `double_col` from numpy arrays and `string_col` from a list |
 | `pandas_to_table` | `deephaven.pandas.to_table` of a DataFrame of the same four columns |
 | `to_pandas` | `deephaven.pandas.to_pandas` of the `empty_table_update` table |
+| `to_pandas_numpy` | the same with `dtype_backend=None`, which makes numpy columns |
+| `to_numpy` | `deephaven.numpy.to_numpy` of the three `int` columns of that table |
 | `read_csv` | `deephaven.read_csv` of the CSV file |
 | `read_parquet` | `deephaven.parquet.read` of the Parquet file (both servers read it lazily) |
 | `read_parquet_select` | the same followed by `.select()`, which reads every value |
@@ -74,6 +76,37 @@ asks both, once a second, to return what is free (`release_freed_memory` in `mai
 
 Times and peaks did not change beyond the run-to-run noise. Dropping the CSV table afterwards
 brings the server back to 71 MB.
+
+## After 16.2: tables from numpy and pandas without Python code per value
+
+`bench/results/2026-12-03-load-16.2.json` (Java one run per case, Oxhaven the median of
+three), and `bench/results/2026-12-03-load-16.2-before.json` for the two new cases before the
+change. A table made from numpy arrays went value by value through about six passes of Python
+code: the null check, jpy's conversion of each number, a copy into a Java array, a list of it
+again, and then Rust read each Python object. Now a numpy array of numbers becomes a Java array
+in one numpy cast, with jpy's wrapping and rounding (checked against the value by value
+conversion for every numpy number type and every primitive type), and the engine copies that
+array's memory at once and finds the null values in one pass. A list of strings is read in
+place. Columns without nulls are no longer copied to put null values in before numpy gets
+them, and an Arrow table is read into the engine without holding Python's lock.
+
+| case | Java s | Oxhaven s, after 16.1 | after 16.2 | Oxhaven peak above before MB, after 16.1 | after 16.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `new_table_numpy` | 1.31 | 6.23 | 0.18 | 416 | 123 |
+| `pandas_to_table` | 2.69 | 7.87 | 0.28 | 509 | 232 |
+| `to_pandas` | 0.95 | 0.05 | 0.06 | 110 | 110 |
+| `to_pandas_numpy` | 0.71 | 0.75 | 0.43 | 346 | 343 |
+| `to_numpy` | 0.07 | 0.08 | 0.03 | 44 | 44 |
+
+Java's peak above its memory before the timed script was 244 MB for `new_table_numpy` and
+265 MB for `pandas_to_table`. Most of what Oxhaven still holds at the peak of those two is
+the Python string objects of the string column, which the input already has once and pandas
+makes again; the numbers are copied once into the Java arrays and once into the table.
+
+One fault was found and fixed on the way: a DataFrame with a column of a pyarrow type was
+made into a table through pyarrow, which shares the memory of the frame's numpy columns
+without nulls, so changing the frame afterwards changed the table. The frame is now copied
+first in that case only, as Java copies every value.
 
 ## After 16.3: CSV columns straight into Arrow buffers, on several threads
 
