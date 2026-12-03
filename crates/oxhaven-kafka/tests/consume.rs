@@ -703,3 +703,92 @@ fn a_simple_byte_array_column_holds_the_bytes() {
         assert_eq!(column.column_type, ColumnType::array(ColumnType::Byte));
     }
 }
+
+/// Records waiting at a broker: `poll` returns the first part and `poll_queued` the rest,
+/// without waiting, as the consumer over librdkafka does with a backlog.
+struct Backlog {
+    parts: Vec<Vec<Record>>,
+    polled: Sender<()>,
+}
+
+impl RecordSource for Backlog {
+    fn poll(&mut self) -> Result<Vec<Record>, KafkaError> {
+        let _ = self.polled.send(());
+        if self.parts.is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+            return Ok(Vec::new());
+        }
+        Ok(self.parts.remove(0))
+    }
+
+    fn poll_queued(&mut self) -> Result<Vec<Record>, KafkaError> {
+        if self.parts.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self.parts.remove(0))
+    }
+}
+
+/// A table over a source with `parts` waiting, after the source's first poll that finds
+/// nothing and one cycle.
+fn backlog(parts: Vec<Vec<Record>>) -> (Arc<dyn Table>, Arc<Failures>) {
+    let value = Spec::Json {
+        columns: vec![("N".to_owned(), ColumnType::Long)],
+        mapping: None,
+    };
+    let plan = Plan::new("test", &[], &Spec::Ignore, &value).unwrap();
+    let graph = SteppedUpdateGraph::new();
+    let (polled_end, polled) = channel();
+    let source = Backlog {
+        parts,
+        polled: polled_end,
+    };
+    let shared: Arc<dyn UpdateGraph> = graph.clone();
+    let table = consume_from(shared, plan, Box::new(source), TableType::Append, "test").unwrap();
+    let failures = Arc::new(Failures::default());
+    let listener: Arc<dyn UpdateListener> = failures.clone();
+    table.add_listener(&listener);
+    // The first poll that waits comes after every part was handed over and added.
+    let _ = polled.recv_timeout(Duration::from_secs(30));
+    graph.run_cycle();
+    (table, failures)
+}
+
+/// Polls that follow one another without waiting are decoded together, in pieces on
+/// several threads, and their rows keep the order they were polled in.
+#[test]
+fn a_backlog_is_decoded_in_pieces_and_keeps_its_order() {
+    let parts: Vec<Vec<Record>> = (0..7)
+        .map(|part| {
+            let offsets = part * 3_001..(part + 1) * 3_001;
+            let json = |offset: i64| format!(r#"{{"N": {}}}"#, offset * 10);
+            (offsets.map(|offset| record(offset, None, Some(json(offset).as_bytes())))).collect()
+        })
+        .collect();
+    let (table, _) = backlog(parts);
+    let index = table.definition().index_of("N").unwrap();
+    let values = table.column(index).chunk(&table.row_set()).unwrap();
+    let values: Vec<Option<i64>> = values.as_primitive::<Int64Type>().iter().collect();
+    let expected: Vec<Option<i64>> = (0..7 * 3_001).map(|n| Some(n * 10)).collect();
+    assert_eq!(values, expected);
+    let offsets = table.definition().index_of("KafkaOffset").unwrap();
+    let offsets = table.column(offsets).chunk(&table.row_set()).unwrap();
+    let offsets: Vec<Option<i64>> = offsets.as_primitive::<Int64Type>().iter().collect();
+    assert_eq!(offsets, (0..7 * 3_001).map(Some).collect::<Vec<_>>());
+}
+
+/// A bad record in a later piece of a backlog fails the table.
+#[test]
+fn a_bad_record_in_a_later_piece_of_a_backlog_fails_the_table() {
+    let mut records: Vec<Record> = (0..20_000)
+        .map(|offset| record(offset, None, Some(br#"{"N": 1}"#)))
+        .collect();
+    records[19_000].value = Some(Bytes::from_static(br#"{"N": "#));
+    let (table, failures) = backlog(vec![records]);
+    assert!(table.is_failed());
+    let failure = failures.0.lock().unwrap().clone().unwrap();
+    assert!(
+        failure.contains("Failed to parse JSON string."),
+        "{failure}"
+    );
+}

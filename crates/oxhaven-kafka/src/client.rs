@@ -8,7 +8,8 @@
 
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use rdkafka::bindings as native;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError as ClientError, RDKafkaErrorCode};
 use rdkafka::message::Message;
@@ -23,8 +24,159 @@ use crate::{property, InitialOffset, KafkaError, Record, RecordSource};
 /// `KafkaIngester#consumerLoop` passes to `KafkaConsumer#poll`.
 const POLL_WAIT: Duration = Duration::from_millis(500);
 
+/// The queue the fetched records of every assigned partition go to, instead of the
+/// consumer's queue, so that a poll takes them many at a time
+/// (`rd_kafka_consume_batch_queue`) rather than one call, one lock and one clock reading
+/// each. The consumer's queue still gets everything else (errors, replies to commits),
+/// which `BaseConsumer::poll` serves.
+///
+/// A partition's queue sends its records here from before the partition is assigned, so
+/// none of them goes to the consumer's queue first: librdkafka does not move a partition's
+/// queue that the application has sent elsewhere when it starts fetching it
+/// (`rd_kafka_toppar_op_fetch_start`, `RD_KAFKA_Q_F_FWD_APP`). Only fetched records and
+/// the consumer errors of the partitions arrive on it, the two kinds of operation that a
+/// batch consume hands back as messages.
+struct Fetched {
+    queue: *mut native::rd_kafka_queue_t,
+}
+
+// SAFETY: librdkafka's queues are made to be used from any thread; each operation on one
+// takes its lock. `ClientSource` uses this one from one thread at a time.
+unsafe impl Send for Fetched {}
+
+impl Fetched {
+    /// A new queue of `consumer`, to which the records of `partitions` of `topic` go.
+    fn new(consumer: &BaseConsumer<Watch>, topic: &str, partitions: &[i32]) -> Self {
+        let client = consumer.client().native_ptr();
+        let name = std::ffi::CString::new(topic).unwrap_or_default();
+        // SAFETY: `client` is the live handle of `consumer`, which outlives the queue (the
+        // field of `ClientSource` that holds it is dropped first). Each partition queue
+        // returned is released once it has been pointed at ours, which keeps its own
+        // reference to ours.
+        unsafe {
+            let queue = native::rd_kafka_queue_new(client);
+            for partition in partitions {
+                let own = native::rd_kafka_queue_get_partition(client, name.as_ptr(), *partition);
+                if !own.is_null() {
+                    native::rd_kafka_queue_forward(own, queue);
+                    native::rd_kafka_queue_destroy(own);
+                }
+            }
+            Self { queue }
+        }
+    }
+
+    /// Up to `room` of the records waiting, after waiting up to `wait` for the first,
+    /// appended to `records`; with any error a record carries, in its place, at the end.
+    fn take(
+        &self,
+        wait: Duration,
+        room: usize,
+        records: &mut Vec<Record>,
+    ) -> Vec<(usize, ClientError)> {
+        let mut errors = Vec::new();
+        // A poll may return fewer than `max.poll.records`, which Java's accepts up to
+        // `Integer.MAX_VALUE`; this bounds the array of a call.
+        let room = room.min(65_536);
+        if room == 0 {
+            return errors;
+        }
+        let mut messages: Vec<*mut native::rd_kafka_message_t> = vec![std::ptr::null_mut(); room];
+        // A batch consume returns early only when the array is full, so it waits for one
+        // record at most and then takes, without waiting, what else there is.
+        let mut count = self.consume(Duration::ZERO, &mut messages);
+        if count == 0 && !wait.is_zero() {
+            count = self.consume(wait, &mut messages[..1]);
+            if count == 1 {
+                count += self.consume(Duration::ZERO, &mut messages[1..]);
+            }
+        }
+        let messages = &messages[..count];
+        // SAFETY: each pointer is a message librdkafka returned that is destroyed only at
+        // the end of this function; its key and payload are `key_len` and `len` bytes long
+        // where not null.
+        unsafe {
+            let size: usize = (messages.iter())
+                .map(|message| (**message).len + (**message).key_len)
+                .sum();
+            let mut bytes = BytesMut::with_capacity(size);
+            let mut spans = Vec::with_capacity(messages.len());
+            let mut span = |pointer: *mut std::ffi::c_void, len: usize| {
+                if pointer.is_null() {
+                    return None;
+                }
+                let start = bytes.len();
+                bytes.extend_from_slice(std::slice::from_raw_parts(pointer as *const u8, len));
+                Some(start..bytes.len())
+            };
+            for message in messages {
+                let message = &**message;
+                if message.err != native::rd_kafka_resp_err_t::RD_KAFKA_RESP_ERR_NO_ERROR {
+                    let code = RDKafkaErrorCode::from(message.err);
+                    errors.push((spans.len(), ClientError::MessageConsumption(code)));
+                    continue;
+                }
+                let mut kind = native::rd_kafka_timestamp_type_t::RD_KAFKA_TIMESTAMP_NOT_AVAILABLE;
+                let time = native::rd_kafka_message_timestamp(message, &mut kind);
+                let timestamp = match kind {
+                    native::rd_kafka_timestamp_type_t::RD_KAFKA_TIMESTAMP_NOT_AVAILABLE => -1,
+                    _ => time,
+                };
+                let key = span(message.key, message.key_len);
+                let value = span(message.payload, message.len);
+                spans.push((message.partition, message.offset, timestamp, key, value));
+            }
+            for message in messages {
+                native::rd_kafka_message_destroy(*message);
+            }
+            let bytes = bytes.freeze();
+            let cut = |range: Option<std::ops::Range<usize>>| range.map(|range| bytes.slice(range));
+            records.extend(
+                spans
+                    .into_iter()
+                    .map(|(partition, offset, timestamp, key, value)| Record {
+                        partition,
+                        offset,
+                        timestamp,
+                        key: cut(key),
+                        value: cut(value),
+                    }),
+            );
+        }
+        errors
+    }
+
+    /// `rd_kafka_consume_batch_queue` into `messages`: how many it filled.
+    fn consume(&self, wait: Duration, messages: &mut [*mut native::rd_kafka_message_t]) -> usize {
+        if messages.is_empty() {
+            return 0;
+        }
+        let wait = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: the queue is live and `messages` has room for `messages.len()` pointers.
+        let count = unsafe {
+            native::rd_kafka_consume_batch_queue(
+                self.queue,
+                wait,
+                messages.as_mut_ptr(),
+                messages.len(),
+            )
+        };
+        usize::try_from(count).unwrap_or(0)
+    }
+}
+
+impl Drop for Fetched {
+    fn drop(&mut self) {
+        // SAFETY: the queue was made by `rd_kafka_queue_new` and is released once; the
+        // partition queues that point at it hold references of their own.
+        unsafe { native::rd_kafka_queue_destroy(self.queue) }
+    }
+}
+
 /// The record source over librdkafka.
 pub struct ClientSource {
+    /// Declared before `consumer`, so released before it.
+    fetched: Fetched,
     consumer: BaseConsumer<Watch>,
     topic: String,
     partitions: Vec<i32>,
@@ -231,7 +383,9 @@ impl ClientSource {
                  offset with no reset policy for partitions: [{}]",
                 undefined.join(", ")
             )));
-        } else if assignment.count() > 0 {
+        }
+        let fetched = Fetched::new(&consumer, topic, &partitions);
+        if undefined.is_empty() && assignment.count() > 0 {
             consumer
                 .assign(&assignment)
                 .map_err(|error| broker_error("cannot assign the partitions", error))?;
@@ -245,6 +399,7 @@ impl ClientSource {
             }
         }
         Ok(Self {
+            fetched,
             consumer,
             topic: topic.to_owned(),
             partitions,
@@ -298,17 +453,22 @@ fn ends_consumption(error: &ClientError, grouped: bool) -> Option<KafkaError> {
     }
 }
 
-impl RecordSource for ClientSource {
+impl ClientSource {
+    /// Up to `max.poll.records` records, waiting up to `wait` for the first.
+    ///
     /// Behavior: org.apache.kafka.clients.consumer.KafkaConsumer#poll: at most
     /// `max.poll.records` records, as soon as there is one.
-    fn poll(&mut self) -> Result<Vec<Record>, KafkaError> {
+    fn take(&mut self, wait: Duration) -> Result<Vec<Record>, KafkaError> {
         if let Some(failure) = self.failure.take() {
             return Err(failure);
         }
         let mut records = Vec::new();
-        let mut wait = POLL_WAIT;
-        while records.len() < self.max_poll_records {
-            match self.consumer.poll(wait) {
+        let mut failure = None;
+        // The consumer's own queue: errors that are not of a partition, and anything else
+        // librdkafka queues for the application. A record should not come this way; one
+        // that does is kept.
+        while failure.is_none() && records.len() < self.max_poll_records {
+            match self.consumer.poll(Duration::ZERO) {
                 None => break,
                 Some(Ok(message)) => records.push(Record {
                     partition: message.partition(),
@@ -317,17 +477,32 @@ impl RecordSource for ClientSource {
                     key: message.key().map(Bytes::copy_from_slice),
                     value: message.payload().map(Bytes::copy_from_slice),
                 }),
-                Some(Err(error)) => {
-                    if let Some(failure) = ends_consumption(&error, self.commits) {
-                        if records.is_empty() {
-                            return Err(failure);
-                        }
-                        self.failure = Some(failure);
-                        break;
-                    }
-                }
+                Some(Err(error)) => failure = ends_consumption(&error, self.commits),
             }
-            wait = Duration::ZERO;
+        }
+        if failure.is_none() {
+            let wait = if records.is_empty() {
+                wait
+            } else {
+                Duration::ZERO
+            };
+            let room = self.max_poll_records - records.len();
+            let base = records.len();
+            let errors = self.fetched.take(wait, room, &mut records);
+            // The records after one that ends the consumption are not returned: the next
+            // poll fails.
+            let ending = (errors.iter())
+                .find_map(|(index, error)| Some((*index, ends_consumption(error, self.commits)?)));
+            if let Some((index, ending)) = ending {
+                records.truncate(base + index);
+                failure = Some(ending);
+            }
+        }
+        if let Some(failure) = failure {
+            if records.is_empty() {
+                return Err(failure);
+            }
+            self.failure = Some(failure);
         }
         // The records of a partition stay in offset order; partitions are in number order
         // (`docs/KAFKA.md`, "For the owner's ruling", on what Java does here).
@@ -350,6 +525,16 @@ impl RecordSource for ClientSource {
             }
         }
         Ok(records)
+    }
+}
+
+impl RecordSource for ClientSource {
+    fn poll(&mut self) -> Result<Vec<Record>, KafkaError> {
+        self.take(POLL_WAIT)
+    }
+
+    fn poll_queued(&mut self) -> Result<Vec<Record>, KafkaError> {
+        self.take(Duration::ZERO)
     }
 }
 

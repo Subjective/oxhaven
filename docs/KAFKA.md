@@ -704,7 +704,22 @@ it:
 This crate makes a stream table per `consume`: the polling thread publishes each decoded
 poll, and a record it cannot decode fails the table and ends the thread. The shutdown
 callback stops the thread, so it ends when the table is dropped, as Java's ingester ends
-when the table's liveness count reaches zero. An append-only table is
+when the table's liveness count reaches zero.
+
+Since task 17 two threads share that work for `consume` (`src/stream.rs`). The polling
+thread gathers the polls that return records without waiting, up to 65,536 records, and
+hands them to a decoding thread, which decodes them in pieces of 8,192 on several threads
+(`oxhaven_column::parallel`) and adds them in the order they were polled. A record that
+fails fails what was gathered with it, as it failed its poll before (`PARITY.md` A15: the
+failed table is the same). Before a poll that waits, everything handed over has been
+added, so a record source that is idle sees what one thread would have done. Java decodes
+on its one ingester thread; a backlog of 20,000,000 JSON records loads about 2.5 times
+faster for this (`docs/LOAD.md`, "After 17"). The consumer takes the records librdkafka
+has fetched in one call (`rd_kafka_consume_batch_queue`) instead of one call each: every
+assigned partition's queue is sent to a queue of the source's own before the partitions
+are assigned, and the consumer's queue keeps the errors that are not of a partition, which
+each poll still reads. `consume_to_partitioned_table` and change data capture keep one
+thread, with the same consumer. An append-only table is
 `blink_to_append_only` of the blink table, and a ring table `ring_table` of it, as in
 Java; each holds the blink table, which ends when they are dropped.
 
