@@ -142,6 +142,8 @@ def cases(rows: int, data_dir: str) -> list[Case]:
     n = rows
     csv_path = os.path.join(data_dir, "data.csv")
     pq_path = os.path.join(data_dir, "data.parquet")
+    wide_path = os.path.join(data_dir, "wide.parquet")
+    pq_dir = os.path.join(data_dir, "parts")
     formulas = [
         "Id = ii",
         "K10 = (int)(ii % 10)",
@@ -186,6 +188,15 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
              client_setup=lambda s: arrow_data(n)),
         Case("to_arrow", f"from deephaven import empty_table\nt = empty_table({n}).update({formulas!r})",
              lambda s, t: t.to_arrow(), client_setup=lambda s: s.open_table("t")),
+        Case("read_parquet_head", "from deephaven import parquet",
+             f"t = parquet.read({wide_path!r}).head(10).select()"),
+        Case("read_parquet_where_select", "from deephaven import parquet",
+             f't = parquet.read({pq_path!r}).where("A > 50000").select()'),
+        Case("read_parquet_select_drop", "from deephaven import parquet",
+             f"t = parquet.read({pq_path!r})\nt2 = t.select()\ndel t2"),
+        Case("read_parquet_dir", "from deephaven import parquet", f"t = parquet.read({pq_dir!r})"),
+        Case("read_parquet_dir_select", "from deephaven import parquet",
+             f"t = parquet.read({pq_dir!r}).select()"),
     ]
 
 
@@ -194,8 +205,22 @@ def write_data(rows: int, data_dir: str) -> None:
     import pyarrow.parquet as pq
 
     table = arrow_data(rows, batch_rows=None)
+    i = np.arange(rows, dtype=np.int64)
     pcsv.write_csv(table, os.path.join(data_dir, "data.csv"))
     pq.write_table(table, os.path.join(data_dir, "data.parquet"))
+    # 24 columns in 4 row groups, for reads of a few rows of a file with large row groups
+    wide = {f"L{c}": (i * (c + 7919)) % 1000003 for c in range(8)}
+    wide.update({f"D{c}": ((i * (c + 15485863)) % 1000003) / 7.0 for c in range(8)})
+    wide.update({f"I{c}": ((i * (c + 31337)) % 100003).astype(np.int32) for c in range(4)})
+    wide.update({f"S{c}": table["S"] for c in range(4)})
+    pq.write_table(pa.table(wide), os.path.join(data_dir, "wide.parquet"),
+                   row_group_size=max(1, -(-rows // 4)))
+    # the same rows as data.parquet in 200 files of a directory
+    parts = os.path.join(data_dir, "parts")
+    os.mkdir(parts)
+    per = max(1, -(-rows // 200))
+    for n, start in enumerate(range(0, rows, per)):
+        pq.write_table(table.slice(start, per), os.path.join(parts, f"part{n:03d}.parquet"))
 
 
 def free_port() -> int:
