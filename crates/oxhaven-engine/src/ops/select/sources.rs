@@ -7,7 +7,7 @@ use crate::table::{forget_reads_through, register_reads_through};
 use arrow::array::{new_empty_array, ArrayRef, Int64Array, UInt32Array};
 use arrow::datatypes::DataType;
 use arrow::row::{RowConverter, SortField};
-use oxhaven_column::RowRedirection;
+use oxhaven_column::FlatSource;
 use oxhaven_contracts::expr::Formula;
 use oxhaven_contracts::graph::{Dependency, UpdateGraph};
 use oxhaven_contracts::rowset::{RowKey, RowSet, NULL_ROW_KEY};
@@ -408,22 +408,136 @@ impl ColumnSource for ConstantSource {
     }
 }
 
-/// Maps position `p` to the `p`th key of a fixed row set: how a flat static result reads the
-/// columns of a parent that is not flat.
+/// A column of a parent that is not flat, read by position: position `p` has the value of
+/// the parent's `p`th row. How a flat static result reads the columns of its parent.
+///
+/// A read of positions is a read of the parent's rows at those positions, so a read of all
+/// of them is one read of the parent's row set, not a lookup of each key.
 ///
 /// Behavior: io.deephaven.engine.table.impl.util.WrappedRowSetRowRedirection over a static
 /// table's row set
-pub(super) struct ByPosition(pub(super) Arc<RowSet>);
+pub(super) struct AtPosition {
+    /// The parent's rows.
+    pub(super) rows: Arc<RowSet>,
+    pub(super) inner: Arc<dyn ColumnSource>,
+}
 
-impl RowRedirection for ByPosition {
-    fn redirect(&self, keys: &[RowKey], _use_prev: bool) -> Vec<RowKey> {
-        keys.iter()
-            .map(|&key| {
-                u64::try_from(key)
+impl AtPosition {
+    /// The parent's key at each of `positions`, `NULL_ROW_KEY` beyond its rows.
+    fn keys_at(&self, positions: &[RowKey]) -> Vec<RowKey> {
+        positions
+            .iter()
+            .map(|&position| {
+                u64::try_from(position)
                     .ok()
-                    .and_then(|position| self.0.get(position))
+                    .and_then(|position| self.rows.get(position))
                     .unwrap_or(NULL_ROW_KEY)
             })
             .collect()
+    }
+
+    fn read(&self, positions: &RowSet, use_prev: bool) -> Result<ArrayRef, TableFailure> {
+        let read = |keys: &RowSet| {
+            if use_prev {
+                self.inner.prev_chunk(keys)
+            } else {
+                self.inner.chunk(keys)
+            }
+        };
+        let size = self.rows.size();
+        match positions.last_row_key() {
+            None => read(positions),
+            // All the parent's rows.
+            Some(last) if positions.size() == size && last as u64 + 1 == size => read(&self.rows),
+            Some(last) if (last as u64) < size => {
+                read(&self.rows.sub_set_for_positions(positions, false))
+            }
+            // A position beyond the parent's rows reads as null.
+            Some(_) => {
+                let keys = self.keys_at(&positions.iter().collect::<Vec<_>>());
+                self.inner.chunk_by_keys(&keys, use_prev)
+            }
+        }
+    }
+}
+
+impl ColumnSource for AtPosition {
+    fn column_type(&self) -> &ColumnType {
+        self.inner.column_type()
+    }
+
+    fn chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
+        self.read(rows, false)
+    }
+
+    fn prev_chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
+        self.read(rows, true)
+    }
+
+    fn chunk_by_keys(&self, keys: &[RowKey], use_prev: bool) -> Result<ArrayRef, TableFailure> {
+        self.inner.chunk_by_keys(&self.keys_at(keys), use_prev)
+    }
+}
+
+/// The values of a static column whose rows are those of a row set that is not flat, held
+/// in one array in the row set's order: the `p`th key's value is at position `p`. A key
+/// outside the row set reads as null, as from a column it was never written to.
+///
+/// Behavior: the storage of a static `update` of a table that is not flat,
+/// io.deephaven.engine.table.impl.sources.SparseArrayColumnSource, which holds the same
+/// values by key.
+pub(super) struct InRowOrder {
+    rows: Arc<RowSet>,
+    values: FlatSource,
+}
+
+impl InRowOrder {
+    /// `values` has one value for each of `rows`, in their order.
+    pub(super) fn new(
+        column_type: ColumnType,
+        rows: Arc<RowSet>,
+        values: ArrayRef,
+    ) -> Result<Self, TableFailure> {
+        if values.len() as u64 != rows.size() {
+            return Err(failure(format!(
+                "{} values for {} row keys",
+                values.len(),
+                rows.size()
+            )));
+        }
+        Ok(Self {
+            rows,
+            values: FlatSource::new(column_type, values)?,
+        })
+    }
+}
+
+impl ColumnSource for InRowOrder {
+    fn column_type(&self) -> &ColumnType {
+        self.values.column_type()
+    }
+
+    fn chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
+        match self.rows.invert(rows) {
+            Ok(positions) => self.values.chunk(&positions),
+            // Some key is not one of the rows.
+            Err(_) => self.chunk_by_keys(&rows.iter().collect::<Vec<_>>(), false),
+        }
+    }
+
+    fn prev_chunk(&self, rows: &RowSet) -> Result<ArrayRef, TableFailure> {
+        self.chunk(rows)
+    }
+
+    fn chunk_by_keys(&self, keys: &[RowKey], use_prev: bool) -> Result<ArrayRef, TableFailure> {
+        let positions: Vec<RowKey> = keys
+            .iter()
+            .map(|&key| {
+                self.rows
+                    .find(key)
+                    .map_or(NULL_ROW_KEY, |position| position as RowKey)
+            })
+            .collect();
+        self.values.chunk_by_keys(&positions, use_prev)
     }
 }

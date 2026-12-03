@@ -6,6 +6,7 @@ use crate::ops::sort::{reverse, tail};
 use crate::table::{empty_table, in_memory_table, uploaded_table};
 use arrow::datatypes::{Field, Schema};
 use arrow::record_batch::RecordBatch;
+use oxhaven_contracts::rowset::NULL_ROW_KEY;
 use oxhaven_testkit::{definition, longs, strings};
 
 fn sym_a_b() -> TableDefinition {
@@ -730,4 +731,79 @@ fn formulas_give_big_number_columns_with_their_scale() {
     }
     let failed = update(&parent, &["R = BD.scale()"], &Compiler);
     assert!(failed.is_err(), "a method of a null BigDecimal throws");
+}
+
+/// The cells of a chunk as text.
+fn cells_of(chunk: Result<ArrayRef, TableFailure>) -> Vec<String> {
+    cells(&chunk.unwrap())
+}
+
+#[test]
+fn a_static_update_of_a_table_that_is_not_flat_reads_its_values_by_key() {
+    // Dense enough not to be wasteful, so that `update` keeps the parent's keys.
+    let keys_of_parent: Vec<i64> = (0..3000).filter(|key| key % 7 != 3).collect();
+    let parent = keyed(&keys_of_parent);
+    let result = update(&parent, &["X = A + B", "Y = X * 2"], &Compiler).unwrap();
+    assert_eq!(keys(&*result), keys_of_parent);
+    let x = column(&result, "X");
+    let expected = |position: usize| (11 * (position as i64 + 1)).to_string();
+    // Every row, some rows, and rows in another order and with repeats.
+    let all: Vec<String> = (0..keys_of_parent.len()).map(expected).collect();
+    assert_eq!(cells_of(x.chunk(&result.row_set())), all);
+    assert_eq!(cells_of(x.prev_chunk(&result.row_set())), all);
+    let some = RowSet::from_keys([0, 1, 2, 4, 2998]);
+    let at = |key: i64| keys_of_parent.binary_search(&key).unwrap();
+    let some_expected: Vec<String> = some.iter().map(|key| expected(at(key))).collect();
+    assert_eq!(cells_of(x.chunk(&some)), some_expected);
+    assert_eq!(
+        cells_of(x.chunk_by_keys(&[2998, NULL_ROW_KEY, 0, 2998], false)),
+        [expected(at(2998)), "null".into(), expected(0), expected(at(2998))]
+    );
+    // Keys the result does not have read as null, as from a column never written there.
+    assert_eq!(
+        cells_of(x.chunk(&RowSet::from_keys([2, 3, 4000]))),
+        [expected(2), "null".into(), "null".into()]
+    );
+    assert_eq!(
+        values(&*result, "Y"),
+        all.iter()
+            .map(|x| (2 * x.parse::<i64>().unwrap()).to_string())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_flattened_select_reads_the_parent_rows_by_position() {
+    use super::super::sources::AtPosition;
+    // Spread over many blocks: `select` flattens first.
+    let keys_of_parent: Vec<i64> = (0..40).map(|i| i * 3000 + i % 5).collect();
+    let parent = keyed(&keys_of_parent);
+    let result = select(&parent, &["Sym", "A", "X = A * B + ii"], &Compiler).unwrap();
+    assert!(result.is_flat());
+    let a: Vec<String> = (0..40).map(|i| (10 * (i + 1)).to_string()).collect();
+    assert_eq!(values(&*result, "A"), a);
+    let x: Vec<String> = (0..40i64)
+        .map(|i| (10 * (i + 1) * (i + 1) + i).to_string())
+        .collect();
+    assert_eq!(values(&*result, "X"), x);
+
+    let by_position = AtPosition {
+        rows: parent.row_set(),
+        inner: column(&parent, "A"),
+    };
+    assert_eq!(cells_of(by_position.chunk(&RowSet::flat(40))), a);
+    assert_eq!(
+        cells_of(by_position.prev_chunk(&RowSet::from_keys([0, 5, 6, 39]))),
+        [&a[0], &a[5], &a[6], &a[39]].map(String::clone)
+    );
+    // A position beyond the parent's rows reads as null.
+    assert_eq!(
+        cells_of(by_position.chunk(&RowSet::from_keys([1, 40]))),
+        [a[1].clone(), "null".into()]
+    );
+    assert_eq!(
+        cells_of(by_position.chunk_by_keys(&[39, 41, NULL_ROW_KEY, 2], false)),
+        [a[39].clone(), "null".into(), "null".into(), a[2].clone()]
+    );
+    assert!(cells_of(by_position.chunk(&RowSet::empty())).is_empty());
 }

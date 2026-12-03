@@ -1,13 +1,13 @@
 //! `select` and `update`: columns whose values are computed once and stored.
 
 use super::plan::{self, Kind, Origin, Plan, Sources, Step};
-use super::sources::{ByPosition, ConstantSource, FormulaInput};
+use super::sources::{AtPosition, ConstantSource, FormulaInput, InRowOrder};
 use super::{result_attributes, spec, Flavor, SelectError};
 use crate::table::{
     holds_values, mark, marks, memoized, tracked_source, CopyType, Marks, QueryTable, TableSpec,
 };
 use arrow::array::ArrayRef;
-use oxhaven_column::{FlatSource, RedirectedSource, RowRedirection, WritableSource};
+use oxhaven_column::{FlatSource, WritableSource};
 use oxhaven_contracts::expr::{ColumnAssignment, Formula, FormulaCompiler};
 use oxhaven_contracts::rowset::RowSet;
 use oxhaven_contracts::schema::ColumnType;
@@ -306,23 +306,25 @@ fn static_result(
     } else {
         flat_rows.clone()
     };
-    // A result column is a plain array when its keys are positions.
+    // A result column is a plain array when its keys are positions, and otherwise one in
+    // the order of the parent's keys, read through them.
     let dense = parent_flat || keys != Keys::Parents;
     let store = |step: &Step, values: ArrayRef| -> Result<Arc<dyn ColumnSource>, TableFailure> {
-        if dense {
-            Ok(Arc::new(FlatSource::new(step.column_type.clone(), values)?))
+        let column_type = step.column_type.clone();
+        Ok(if dense {
+            Arc::new(FlatSource::new(column_type, values)?)
         } else {
-            let column = WritableSource::new(step.column_type.clone());
-            column.fill(&parent_rows, &values)?;
-            Ok(Arc::new(column))
-        }
+            Arc::new(InRowOrder::new(column_type, parent_rows.clone(), values)?)
+        })
     };
-    let by_position: Arc<dyn RowRedirection> = Arc::new(ByPosition(parent_rows.clone()));
     let at_position = |column: Arc<dyn ColumnSource>| -> Arc<dyn ColumnSource> {
         if *parent_rows == flat_rows {
             column
         } else {
-            Arc::new(RedirectedSource::new(by_position.clone(), column))
+            Arc::new(AtPosition {
+                rows: parent_rows.clone(),
+                inner: column,
+            })
         }
     };
 
