@@ -197,6 +197,22 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
         Case("read_parquet_dir", "from deephaven import parquet", f"t = parquet.read({pq_dir!r})"),
         Case("read_parquet_dir_select", "from deephaven import parquet",
              f"t = parquet.read({pq_dir!r}).select()"),
+        # Formulas that call functions, and a string literal chosen per row (task 16.7).
+        Case("update_function", "from deephaven import empty_table",
+             f"t = empty_table({n}).update(['X = sqrt(ii) + abs(ii - 5.0)', 'Y = Math.max(ii, 3)', "
+             "'Z = (int) round(ii / 3.0)'])"),
+        Case("update_string_literal", "from deephaven import empty_table",
+             f"t = empty_table({n}).update(['S = ii % 3 == 0 ? `fizz` : `other`'])"),
+        # A static update and select of a filtered table, whose row keys are not one range.
+        Case("where_update", f"from deephaven import empty_table\nsrc = empty_table({n}).update({formulas!r})",
+             't = src.where("A > 90000").update(["Y = A * 2", "Z = B + 1"])'),
+        Case("where_select", f"from deephaven import empty_table\nsrc = empty_table({n}).update({formulas!r})",
+             't = src.where("A > 90000").select()'),
+        # Half the rows of a table, and of a Parquet file, kept and stored again.
+        Case("where_half_select", f"from deephaven import empty_table\nsrc = empty_table({n}).update({formulas!r})",
+             't = src.where("A > 50000").select()'),
+        Case("read_parquet_where_select", "from deephaven import parquet",
+             f't = parquet.read({pq_path!r}).where("A > 50000").select()'),
     ]
 
 

@@ -246,3 +246,66 @@ What changed:
   file's footer, read to find the columns, is not read a second time. Strings are checked
   for UTF-8 with SIMD instructions. On these files none of this shows in the times: one
   file has 2 row groups, and the 200 files of the directory open in 5 ms either way.
+
+## After 16.7: formulas, and `select` and `update` of filtered tables
+
+Six cases were added: `update_function` (three formulas that call `sqrt`, `abs`,
+`Math.max` and `round`), `update_string_literal` (a ternary of two string literals),
+`where_update` and `where_select` (a static `update` and `select` of the tenth of a
+made table that `A > 90000` keeps), and `where_half_select` and
+`read_parquet_where_select` (`select` of the half that `A > 50000` keeps, of a made table
+and of the Parquet file). `bench/results/2026-12-03-load-16.7-before.json` and
+`2026-12-03-load-16.7-half-before.json` are the code before 16.7, with Java beside it in
+the first; `2026-12-03-load-16.7.json` and `2026-12-03-load-16.7-half.json` after it.
+2,000,000 rows, three runs each, medians below. Another build ran on the machine during
+some of the runs.
+
+| case | Java s | before s | after s | Java before / peak / after MB | Oxhaven before / peak / after MB, before 16.7 | after 16.7 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `empty_table_update` | 2.31 | 0.064 | 0.057 | 404 / 717 / 717 | 57 / 218 / 161 | 57 / 202 / 159 |
+| `update_function` | 1.50 | 0.088 | 0.055 | 398 / 523 / 525 | 56 / 177 / 121 | 57 / 166 / 123 |
+| `update_string_literal` | 1.65 | 0.049 | 0.038 | 402 / 510 / 511 | 57 / 175 / 109 | 57 / 134 / 105 |
+| `where_update` | 0.71 | 0.037 | 0.009 | 686 / 770 / 770 | 218 / 221 / 173 | 200 / 203 / 162 |
+| `where_select` | 0.48 | 0.60 | 0.020 | 647 / 677 / 680 | 214 / 219 / 169 | 208 / 211 / 165 |
+| `where_half_select` | | 3.59 | 0.066 | | 214 / 228 / 197 | 202 / 227 / 197 |
+| `read_parquet_where_select` | | 7.16 | 0.97 | | 54 / 325 / 117 | 58 / 323 / 119 |
+
+What changed:
+
+- A `select` of a table whose rows are not consecutive, as a filter leaves them, first
+  numbers the rows from 0 and reads each parent column through those numbers. It looked
+  up the parent's key of every row one at a time, which took most of the 3.6 s of
+  `where_half_select` and of the 7.2 s of the Parquet case. It now reads the parent's rows
+  at those numbers as one set: all of them, in the common case, are simply the parent's
+  rows.
+- A static `update` of such a table kept each new column as a place per row key, 8 bytes a
+  row, beside the values. It now keeps one array of the values in the order of the
+  parent's rows and finds a key's place in the row set when it is read.
+- A formula that called any function was computed on one thread for the whole table at
+  once. A function that keeps no state and gives the same answer every time (the math
+  functions, `abs`, `min`, `max`, casts, the string methods, `isNull`, the time
+  conversions and their like) now lets the formula be computed in pieces of 65,536 rows on
+  every core, as operators already did. The clock, the random functions, Python functions
+  and the functions of vectors and arrays stay on one pass. The row numbers `i`, `ii` and
+  `k` are made for each piece instead of for the whole table first.
+- `cond ? "a" : "b"` made a string array of the whole table for each literal before
+  choosing; the literal is now copied once, into the result.
+
+Results are the same, value for value: the tests compare formulas of every kind computed
+in pieces on 1, 2 and 4 threads with one pass over the same rows, including failures.
+
+Not changed: the string results of formulas computed in pieces are still joined with one
+copy, and a parent column read in pieces still makes a list of row numbers first; neither
+showed in these cases after the changes above. The memory of `lazy_update` keeps every
+distinct input it has seen for as long as the column lives; Java's does too (the
+`ConcurrentHashMap` of `DhFormulaColumn`), so it stays.
+
+Release build settings: thin link-time optimisation with one code generation unit
+(`lto = "thin"`, `codegen-units = 1`) was measured with `bench/bench.py` on the update,
+filter, sort and aggregation cases, three servers interleaved
+(`bench/results/2026-12-03-task-16.7-release-profile-run1.json` and `-run2.json`). It did
+not help: the sorts were 15 to 25 % slower (`sort_two` at 10M rows 1.65 to 1.70 s against
+1.32 to 1.49 s), the formulas and filters within the noise, and a whole release build took
+9 min instead of about 7.5 min. The workspace keeps the default release profile. The
+console and TLS guides now build and run a release binary: a debug build computes tables
+10 to 50 times more slowly.

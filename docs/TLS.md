@@ -15,8 +15,8 @@ system, so they are command line options.
 | `--port <port>` | `http.port` | the port; the default is 443 with `--tls-cert`, 10000 without (`JettyConfig#port`) |
 
 ```bash
-cargo build -p oxhaven-server --features tls      # or --features python, which turns tls on
-oxhaven-server --tls-cert server-chain.pem --tls-key server-key.pem --port 8443 \
+cargo build --release -p oxhaven-server --features tls   # or --features python, which turns tls on
+target/release/oxhaven-server --tls-cert server-chain.pem --tls-key server-key.pem --port 8443 \
   --web-root /path/to/web-root
 ```
 

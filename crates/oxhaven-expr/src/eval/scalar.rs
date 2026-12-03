@@ -218,6 +218,20 @@ pub(super) fn arithmetic<T: JavaNumber>(
     )))
 }
 
+/// Whether [`choose`] chooses between arrays of `data_type`.
+pub(super) fn chooses(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Int8
+            | DataType::UInt16
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+    )
+}
+
 /// For each row the value of `if_true` where `condition`, which has no nulls, is true and
 /// that of `if_false` elsewhere. `None` for arrays that are not of Java's primitives.
 pub(super) fn choose(

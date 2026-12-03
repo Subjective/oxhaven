@@ -363,3 +363,79 @@ fn branches_not_taken_and_operands_not_needed_do_not_fail() {
         "java.lang.ArithmeticException: / by zero"
     );
 }
+
+/// Formulas that call functions and methods, which are evaluated in pieces too.
+const FUNCTION_FORMULAS: [&str; 16] = [
+    "sqrt(D) + abs(I)",
+    "Math.max(I, L)",
+    "max(I, 3) - min(Sh, B)",
+    "(int) round(D * 3)",
+    "pow(D, 2) + signum(F)",
+    "isNull(T) ? -1 : T.length()",
+    "isNull(T) ? `none` : T.toUpperCase()",
+    "replaceIfNull(I, 5) + ii",
+    "isNaN(D) || isInf(F)",
+    "X ? `yes` : `no`",
+    "I > 0 ? `positive` : T",
+    "X ? T : `none` + ii",
+    "Integer.toString(I) + `_` + k",
+    "abs(L) % 11 == 3 ? null : `n` + abs(I)",
+    "clamp(D, -2.0, 2.0)",
+    "isNull(T) ? false : T.startsWith(`t1`)",
+];
+
+#[test]
+fn formulas_with_functions_give_the_values_of_one_pass_on_any_number_of_threads() {
+    for (seed, rows) in SIZES.into_iter().enumerate() {
+        let table = table(rows, 100 + seed as u64);
+        let selection = RowSet::from_keys((0..rows as i64).filter(|key| key % 5 != 2));
+        let positions: Vec<usize> = selection.iter().map(|key| key as usize).collect();
+        for text in FUNCTION_FORMULAS {
+            let formula = compile(&table, text);
+            let expected = one_pass_each(&table, &*formula, rows);
+            for threads in [1, 2, 4] {
+                let actual = with_threads(threads, || formula.evaluate(&table, &table.rows, false))
+                    .unwrap_or_else(|e| panic!("{text} failed: {e}"));
+                assert_eq!(
+                    actual.data_type(),
+                    &formula.result_type().arrow_type(),
+                    "Arrow type of {text}"
+                );
+                assert!(
+                    render(&actual) == expected,
+                    "{text} over {rows} rows on {threads} threads differs from one pass"
+                );
+            }
+            let scattered: Vec<&String> = positions.iter().map(|row| &expected[*row]).collect();
+            let actual = with_threads(3, || formula.evaluate(&table, &selection, false))
+                .unwrap_or_else(|e| panic!("{text} failed: {e}"));
+            assert!(
+                render(&actual).iter().collect::<Vec<_>>() == scattered,
+                "{text} over scattered rows differs from one pass"
+            );
+        }
+    }
+}
+
+/// A function that fails in the last piece only fails as one pass does, and one whose
+/// failing rows take the other branch does not fail.
+#[test]
+fn a_function_failing_in_a_late_piece_fails_as_one_pass() {
+    let rows = 3 * PIECE + 5;
+    let table = failing_table(rows);
+    let formula = compile(&table, "abs(A % Z) + (N ? 1 : 2)");
+    for threads in [1, 4] {
+        assert_eq!(
+            failure_of(with_threads(threads, || formula.evaluate(
+                &table,
+                &table.rows,
+                false
+            ))),
+            "java.lang.ArithmeticException: / by zero"
+        );
+    }
+    let formula = compile(&table, &format!("A < {} ? abs(A % Z) : -1", rows - 1));
+    let values = with_threads(4, || formula.evaluate(&table, &table.rows, false)).expect("values");
+    assert_eq!(render(&values)[rows - 1], "-1");
+    assert_eq!(render(&values)[rows - 2], "0");
+}
