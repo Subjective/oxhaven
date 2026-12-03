@@ -130,3 +130,43 @@ went from 483 MB to about 230 MB above idle, for an 83 MB file and a table of ab
 Java's went up 308 MB. Most of what is left is the file and its cells, both held while the
 file is cut. After the read the server holds about 5 MB more than before 16.3, which the
 measurements do not explain; the table itself is the same size.
+
+## After 16.4: Kafka loading and appended columns
+
+`bench/results/2026-12-03-load-16.4.json` (three runs), against
+`2026-12-03-load-16.4-before.json` measured on the code before it, for the case
+`kafka_json_append`: 2,000,000 JSON records of six fields (long, string, double, int, long,
+string) over four partitions, consumed from the start into an append-only table, which
+also gets Kafka's partition, offset and timestamp columns. The case ends when the table
+holds every record. Deephaven 42.9 takes 5.9 s for it on this machine.
+
+| | seconds | Oxhaven before / peak / after MB |
+| --- | ---: | --- |
+| before 16.4 | 13.6 | 58 / 649 / 424 |
+| after the fetch pause only (`2026-12-03-load-16.4-fetch-only.json`) | 6.5 | 57 / 1083 / 951 |
+| after 16.4 | 2.4, 2.5, 2.6 | 57 / 289 to 314 / 193 to 196 |
+
+Three things took the time and the memory:
+
+- librdkafka stops fetching a partition while 100,000 of its records wait to be polled
+  and looks again only a second later. A consumer that kept up waited that second again
+  and again: polling alone took 8 s. Java's consumer has no such pause. The pause is now
+  10 ms (`docs/KAFKA.md`, "Consumer properties"); polling alone takes about 1.2 s.
+- Every JSON record was copied, read into a tree with a string for every name, text and
+  number, and each column gathered a list of optional values before its array. The tree
+  now borrows from the record and keeps only the fields the columns use, and the cells go
+  straight into Arrow builders: decoding the 2,000,000 records takes 0.7 s on one thread,
+  down from 2.4 s, with the same values and errors.
+- The blink table under the append-only table and the append-only table itself kept an
+  8-byte place per row and column, in a vector that grew one row at a time, and every
+  write in a cycle recorded the previous place of each row it touched, new rows included,
+  in a tree that lived until the next write. Faster loading made that worse (951 MB
+  after). A column whose rows are only appended, replaced or cut at the end now keeps a
+  short list of pieces of the arrays it was given, and the list as the cycle began for
+  previous values: nothing per row. Any other write turns it back into a place per row.
+
+What is left after the load is about the table: 2,000,000 rows of nine columns hold about
+125 MB, and the server idles at 57 MB. The update graph's cycle of one second is not the
+bound: with `--cycle-ms 100` the case takes 2.0 s instead of 2.4 s. Input tables now record
+a cycle's changes as row sets, so that an append of many rows is one range, not a key at a
+time.

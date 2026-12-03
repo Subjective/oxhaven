@@ -1,0 +1,38 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "oxhaven",
+   "case": "kafka_json_append",
+   "startup_s": 1.15,
+   "idle_mb": 57,
+   "before_mb": 58,
+   "seconds": 2.384,
+   "peak_mb": 289,
+   "after_mb": 193,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "kafka_json_append",
+   "startup_s": 1.01,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 2.496,
+   "peak_mb": 314,
+   "after_mb": 196,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "kafka_json_append",
+   "startup_s": 0.92,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 2.598,
+   "peak_mb": 306,
+   "after_mb": 194,
+   "rep": 2
+  }
+ ]
+}

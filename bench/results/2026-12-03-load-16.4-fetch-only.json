@@ -1,0 +1,16 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "oxhaven",
+   "case": "kafka_json_append",
+   "startup_s": 1.26,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 6.547,
+   "peak_mb": 1083,
+   "after_mb": 951,
+   "rep": 0
+  }
+ ]
+}
