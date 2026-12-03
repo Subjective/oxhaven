@@ -17,8 +17,8 @@ not change: these rewrite how aggregation state is held.
 | Part | What | Status |
 | --- | --- | --- |
 | 17.1 | First and last of blink and add-only parents write the cells of the row each group shows straight to the result column, once for all columns, instead of keeping each value again as a `Scalar` | done |
-| 17.2 | Result columns: previous values as copied blocks of places instead of a hash map whose capacity outlives the cycle; a batch of values that no place uses is freed once no previous value needs it, instead of waiting for a compaction | in review |
-| 17.3 | Per-cycle lists of the aggregation (marks, touched slots) released between cycles instead of kept at the size of the largest cycle | open |
+| 17.2 | Result columns: previous values as copied blocks of places instead of a hash map whose capacity outlives the cycle; a batch of values that no place uses is freed once no previous value needs it, instead of waiting for a compaction | done |
+| 17.3 | Per-cycle lists of the aggregation (marks, touched slots) released between cycles instead of kept at the size of the largest cycle, with slots as `u32` and a touched slot's starting row count kept beside it instead of in a list over every slot | in review |
 
 ## Gate
 

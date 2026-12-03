@@ -405,7 +405,7 @@ pub(super) const RECOMPUTE: u8 = 2;
 pub struct Marks {
     state: Vec<u8>,
     /// The slots with a non-zero state.
-    touched: Vec<usize>,
+    touched: Vec<u32>,
     /// Whether [`MODIFIED`] is not noted: while the first result is made, every slot is
     /// written whatever its marks.
     recompute_only: bool,
@@ -425,7 +425,7 @@ impl Marks {
         }
         let before = self.state[slot];
         if before == 0 {
-            self.touched.push(slot);
+            self.touched.push(slot as u32);
         }
         self.state[slot] = before | bits;
         before | bits != before
@@ -436,7 +436,7 @@ impl Marks {
         let mut slots: Vec<usize> = self
             .touched
             .iter()
-            .copied()
+            .map(|&slot| slot as usize)
             .filter(|&slot| self.state[slot] & bit != 0)
             .collect();
         slots.sort_unstable();
@@ -445,7 +445,9 @@ impl Marks {
 
     /// Whether any slot is marked with `bit`.
     pub(super) fn any(&self, bit: u8) -> bool {
-        self.touched.iter().any(|&slot| self.state[slot] & bit != 0)
+        self.touched
+            .iter()
+            .any(|&slot| self.state[slot as usize] & bit != 0)
     }
 
     /// Makes [`Marks::note`] of slots below `slots` not grow the marks.
@@ -462,7 +464,8 @@ impl Marks {
 
     pub(super) fn clear(&mut self) {
         for slot in self.touched.drain(..) {
-            self.state[slot] = 0;
+            self.state[slot as usize] = 0;
         }
+        super::aggregator::release_large(&mut self.touched);
     }
 }
