@@ -21,5 +21,5 @@ pub mod writer;
 pub(crate) mod tests;
 
 pub use exchange::Barrage;
-pub use snapshot::snapshot_request_messages;
+pub use snapshot::{snapshot_request_messages, snapshot_request_messages_into};
 pub use writer::WireOptions;

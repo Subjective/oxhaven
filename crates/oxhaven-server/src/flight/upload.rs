@@ -398,13 +398,14 @@ impl TableUpload {
         let Some(layout) = self.layout else {
             return Err(Status::invalid_argument("Result flight schema never provided").into());
         };
-        layout.table(&self.batches)
+        layout.table(self.batches)
     }
 }
 
 impl Layout {
-    /// The static, flat table of `batches`, which were read with the schema sent.
-    fn table(self, batches: &[RecordBatch]) -> Result<Arc<dyn Table>, UploadError> {
+    /// The static, flat table of `batches`, which were read with the schema sent. Each
+    /// batch is let go once it is converted.
+    fn table(self, batches: Vec<RecordBatch>) -> Result<Arc<dyn Table>, UploadError> {
         let fields: Vec<Field> = self
             .definition
             .columns()
@@ -413,10 +414,10 @@ impl Layout {
             .collect();
         let stored = Arc::new(Schema::new(fields));
         let batches = batches
-            .iter()
-            .map(|batch| stored_batch(batch, &self.definition, &stored))
+            .into_iter()
+            .map(|batch| stored_batch(&batch, &self.definition, &stored))
             .collect::<Result<Vec<_>, _>>()?;
-        let table: Arc<dyn Table> = uploaded_table(self.definition, &batches)
+        let table: Arc<dyn Table> = uploaded_table(self.definition, batches)
             .map_err(|failure| UploadError::Internal(failure.message))?;
         remember_uploaded(&table, self.sent.as_ref().clone());
         Ok(table)
@@ -437,7 +438,7 @@ pub fn table_of_batches(
         definition: convert_schema(schema)?,
         sent: Arc::new(schema.clone()),
     };
-    layout.table(batches)
+    layout.table(batches.to_vec())
 }
 
 /// Decodes one record batch. Every buffer must lie inside the body: the Arrow reader
@@ -464,7 +465,10 @@ fn read_batch(
             "the record batch describes buffers outside its body".into(),
         ));
     }
-    // a copy, because the reader wants the alignment of a fresh allocation
+    // A copy of exactly the body, which the batch's columns then share. Reading the
+    // message's own bytes in place would avoid the copy, but they hold on to the receive
+    // buffer they were cut from, which measured as a higher peak for a large upload
+    // (`docs/LOAD.md`, "After 16.5").
     let body = Buffer::from_vec(body.to_vec());
     let read = catch_unwind(AssertUnwindSafe(|| {
         ipc::reader::read_record_batch(

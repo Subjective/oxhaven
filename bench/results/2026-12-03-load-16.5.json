@@ -1,0 +1,137 @@
+{
+ "rows": 2000000,
+ "results": [
+  {
+   "server": "java",
+   "case": "import_table",
+   "startup_s": 4.97,
+   "idle_mb": 403,
+   "before_mb": 403,
+   "seconds": 1.096,
+   "peak_mb": 732,
+   "after_mb": 732,
+   "rep": 0
+  },
+  {
+   "server": "java",
+   "case": "import_table",
+   "startup_s": 5.02,
+   "idle_mb": 393,
+   "before_mb": 393,
+   "seconds": 1.241,
+   "peak_mb": 705,
+   "after_mb": 708,
+   "rep": 1
+  },
+  {
+   "server": "java",
+   "case": "import_table",
+   "startup_s": 5.25,
+   "idle_mb": 400,
+   "before_mb": 402,
+   "seconds": 1.221,
+   "peak_mb": 724,
+   "after_mb": 724,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "import_table",
+   "startup_s": 0.95,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.141,
+   "peak_mb": 220,
+   "after_mb": 142,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "import_table",
+   "startup_s": 1.15,
+   "idle_mb": 57,
+   "before_mb": 57,
+   "seconds": 0.121,
+   "peak_mb": 224,
+   "after_mb": 143,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "import_table",
+   "startup_s": 0.94,
+   "idle_mb": 55,
+   "before_mb": 55,
+   "seconds": 0.157,
+   "peak_mb": 220,
+   "after_mb": 143,
+   "rep": 2
+  },
+  {
+   "server": "java",
+   "case": "to_arrow",
+   "startup_s": 5.69,
+   "idle_mb": 386,
+   "before_mb": 665,
+   "seconds": 0.905,
+   "peak_mb": 815,
+   "after_mb": 816,
+   "rep": 0
+  },
+  {
+   "server": "java",
+   "case": "to_arrow",
+   "startup_s": 4.93,
+   "idle_mb": 383,
+   "before_mb": 665,
+   "seconds": 0.952,
+   "peak_mb": 749,
+   "after_mb": 762,
+   "rep": 1
+  },
+  {
+   "server": "java",
+   "case": "to_arrow",
+   "startup_s": 5.43,
+   "idle_mb": 406,
+   "before_mb": 694,
+   "seconds": 0.798,
+   "peak_mb": 813,
+   "after_mb": 814,
+   "rep": 2
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_arrow",
+   "startup_s": 1.06,
+   "idle_mb": 57,
+   "before_mb": 219,
+   "seconds": 0.161,
+   "peak_mb": 359,
+   "after_mb": 179,
+   "rep": 0
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_arrow",
+   "startup_s": 1.17,
+   "idle_mb": 57,
+   "before_mb": 215,
+   "seconds": 0.155,
+   "peak_mb": 355,
+   "after_mb": 180,
+   "rep": 1
+  },
+  {
+   "server": "oxhaven",
+   "case": "to_arrow",
+   "startup_s": 1.06,
+   "idle_mb": 57,
+   "before_mb": 221,
+   "seconds": 0.148,
+   "peak_mb": 361,
+   "after_mb": 178,
+   "rep": 2
+  }
+ ]
+}

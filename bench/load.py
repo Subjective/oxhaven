@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass
+from typing import Any, Callable, Optional, Union
 
 PSK = "loadbench"
 
@@ -52,12 +53,20 @@ os._exit(0)
 
 @dataclass
 class Case:
+    """One measurement. `setup` and a string `timed` run in the server's Python console.
+
+    A case of a client path (Flight DoPut, DoGet) gives `timed` as a callable instead, which the
+    benchmark process calls with the session and what `client_setup(session)` returned; the
+    client setup runs untimed, after `setup`.
+    """
+
     name: str
     setup: str
-    timed: str
+    timed: Union[str, Callable[[Any, Any], Any]]
     # When set, a script the client runs again every 10 ms after `timed` until it succeeds;
     # the case's time ends with the first success.
     until: str | None = None
+    client_setup: Optional[Callable[[Any], Any]] = None
 
 
 KAFKA_TOPIC = "loadbench_json"
@@ -110,6 +119,25 @@ def produce_topic(rows: int, broker: str) -> None:
     producer.close()
 
 
+def arrow_data(rows: int, batch_rows: Optional[int] = 65536):
+    """The benchmark's six columns as a pyarrow table, in record batches of `batch_rows` rows."""
+    import numpy as np
+    import pyarrow as pa
+
+    i = np.arange(rows, dtype=np.int64)
+    table = pa.table({
+        "Id": i,
+        "K10": (i % 10).astype(np.int32),
+        "K10k": ((i * 7919) % 10000).astype(np.int32),
+        "A": ((i * 31337) % 100003).astype(np.int32),
+        "B": ((i * 15485863) % 1000003) / 7.0,
+        "S": pa.array(["s" + str(v) for v in (i % 1000)]),
+    })
+    if batch_rows is None:
+        return table
+    return pa.Table.from_batches(table.to_batches(max_chunksize=batch_rows))
+
+
 def cases(rows: int, data_dir: str) -> list[Case]:
     n = rows
     csv_path = os.path.join(data_dir, "data.csv")
@@ -154,24 +182,18 @@ _s = np.array(["s" + str(i % 1000) for i in range(_n)], dtype=object)
         Case("read_parquet", "from deephaven import parquet", f"t = parquet.read({pq_path!r})"),
         Case("read_parquet_select", "from deephaven import parquet",
              f"t = parquet.read({pq_path!r}).select()"),
+        Case("import_table", "", lambda s, data: s.import_table(data),
+             client_setup=lambda s: arrow_data(n)),
+        Case("to_arrow", f"from deephaven import empty_table\nt = empty_table({n}).update({formulas!r})",
+             lambda s, t: t.to_arrow(), client_setup=lambda s: s.open_table("t")),
     ]
 
 
 def write_data(rows: int, data_dir: str) -> None:
-    import numpy as np
-    import pyarrow as pa
     import pyarrow.csv as pcsv
     import pyarrow.parquet as pq
 
-    i = np.arange(rows, dtype=np.int64)
-    table = pa.table({
-        "Id": i,
-        "K10": (i % 10).astype(np.int32),
-        "K10k": ((i * 7919) % 10000).astype(np.int32),
-        "A": ((i * 31337) % 100003).astype(np.int32),
-        "B": ((i * 15485863) % 1000003) / 7.0,
-        "S": pa.array(["s" + str(v) for v in (i % 1000)]),
-    })
+    table = arrow_data(rows, batch_rows=None)
     pcsv.write_csv(table, os.path.join(data_dir, "data.csv"))
     pq.write_table(table, os.path.join(data_dir, "data.parquet"))
 
@@ -255,11 +277,15 @@ def run_case(kind: str, case: Case, args: argparse.Namespace, log) -> dict:
                     auth_token=PSK)
         if case.setup:
             s.run_script(case.setup)
+        prepared = case.client_setup(s) if case.client_setup else None
         time.sleep(0.5)
         before = rss_kb(proc.pid)
         with Sampler(proc.pid) as sm:
             t0 = time.monotonic()
-            s.run_script(case.timed)
+            if callable(case.timed):
+                result = case.timed(s, prepared)
+            else:
+                s.run_script(case.timed)
             while case.until is not None:
                 try:
                     s.run_script(case.until)
@@ -269,6 +295,7 @@ def run_case(kind: str, case: Case, args: argparse.Namespace, log) -> dict:
                         raise
                     time.sleep(0.01)
             seconds = time.monotonic() - t0
+        # A client case's result (an imported table's handle) stays alive until the session closes.
         time.sleep(2.0)
         after = rss_kb(proc.pid)
         s.close()

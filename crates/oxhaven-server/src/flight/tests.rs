@@ -697,6 +697,67 @@ fn bitmaps_are_whole_words_and_sentinels_lie_under_nulls() {
     assert_eq!(batch.body[24], b'c');
 }
 
+/// The writer copies bitmaps, values and string bytes in bulk; the rows it writes must be
+/// the slice's own, from its first row, with nothing of the rows around it.
+#[test]
+fn slices_are_written_without_the_rows_around_them() {
+    let encode = |column: ArrayRef, offset: usize, rows: usize| {
+        let batch = encode_batch(&[column], &[true], offset, rows).unwrap();
+        batch_of(&FlightData {
+            data_header: batch.header.into(),
+            data_body: batch.body.into(),
+            ..Default::default()
+        })
+    };
+    // a slice that starts within a byte of the validity bitmap, and one whose bitmap
+    // byte holds valid rows after its end
+    let ints: ArrayRef = Arc::new(Int32Array::from(
+        (0..20)
+            .map(|i| (i % 5 != 4).then_some(i))
+            .collect::<Vec<_>>(),
+    ));
+    let batch = encode(ints.clone(), 3, 6);
+    assert_eq!(batch.nodes, [(6, 1)]);
+    assert_eq!(batch.buffers, [(0, 8), (8, 24)]);
+    assert_eq!(batch.body[..8], [0b11_1101, 0, 0, 0, 0, 0, 0, 0]);
+    let cells: Vec<i32> = batch.body[8..32]
+        .chunks(4)
+        .map(|cell| i32::from_le_bytes(cell.try_into().unwrap()))
+        .collect();
+    assert_eq!(cells, [3, i32::MIN, 5, 6, 7, 8]);
+    let batch = encode(ints, 0, 6);
+    assert_eq!(batch.body[..8], [0b10_1111, 0, 0, 0, 0, 0, 0, 0]);
+
+    // a null boolean that holds true is written false, and so is everything past the end
+    let valid: Vec<bool> = (0..20).map(|i| i != 2).collect();
+    let bools: ArrayRef = Arc::new(BooleanArray::new(vec![true; 20].into(), Some(valid.into())));
+    let batch = encode(bools, 1, 3);
+    assert_eq!(batch.buffers, [(0, 8), (8, 8)]);
+    assert_eq!(batch.body[0], 0b101);
+    assert_eq!(batch.body[8], 0b101);
+
+    // a null string whose offsets cover bytes still has none, and the offsets start at 0
+    let strings: ArrayRef = Arc::new(StringArray::new(
+        arrow::buffer::OffsetBuffer::new(vec![0, 2, 5, 7, 8].into()),
+        arrow::buffer::Buffer::from_slice_ref(b"abcdefgh"),
+        Some(vec![true, false, true, true].into()),
+    ));
+    let batch = encode(strings.clone(), 0, 4);
+    let offsets: Vec<i32> = batch.body[8..28]
+        .chunks(4)
+        .map(|cell| i32::from_le_bytes(cell.try_into().unwrap()))
+        .collect();
+    assert_eq!(offsets, [0, 2, 2, 4, 5]);
+    assert_eq!(batch.body[32..37], *b"abfgh");
+    let batch = encode(strings, 1, 2);
+    let offsets: Vec<i32> = batch.body[8..20]
+        .chunks(4)
+        .map(|cell| i32::from_le_bytes(cell.try_into().unwrap()))
+        .collect();
+    assert_eq!(offsets, [0, 0, 2]);
+    assert_eq!(batch.body[24..26], *b"fg");
+}
+
 const PUT_CASES: [&str; 16] = [
     "put_plain",
     "put_typed",

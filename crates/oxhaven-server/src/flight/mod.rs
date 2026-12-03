@@ -29,10 +29,10 @@ pub(crate) mod tests;
 pub use browser::BrowserFlightGrpc;
 pub(crate) use encode::has_sentinel;
 pub use encode::{
-    encode_batch, record_batch_messages, record_batch_messages_with, schema_message, BatchOptions,
-    EncodeError, EncodedBatch,
+    encode_batch, record_batch_messages, record_batch_messages_into, record_batch_messages_with,
+    schema_message, BatchOptions, EncodeError, EncodedBatch, Sink,
 };
-pub use service::{do_get_messages, flight_info, FlightGrpc};
+pub use service::{do_get_messages, do_get_messages_into, flight_info, FlightGrpc};
 pub use upload::{
     convert_schema, not_ported, schema_from_ipc_bytes, table_of_batches, TableUpload, UploadError,
 };

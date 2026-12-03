@@ -39,9 +39,23 @@ use tonic::Status;
 
 use super::codec::ColumnSet;
 use super::writer::{subscription_messages, BarrageMessage, ModColumn, SubView, WireOptions};
-use crate::flight::{schema_message, wire_columns, wire_schema};
+use crate::flight::{schema_message, wire_columns, wire_schema, EncodeError};
 use crate::table::support::internal_status;
 use crate::wire_columns::WireColumn;
+
+/// Everything about a subscription that decides the messages an update is written as for
+/// it: subscriptions alike in all of it are sent the same messages.
+#[derive(PartialEq)]
+struct SeenAs {
+    options: WireOptions,
+    is_full_subscription: bool,
+    viewport: Option<RowSet>,
+    /// The direction the viewport is read in for this message.
+    reversed: bool,
+    /// The direction the subscription asked for.
+    reverse_viewport: bool,
+    columns: Option<ColumnSet>,
+}
 
 /// Behavior: `io.deephaven.extensions.barrage.util.BarrageUtil#MIN_SNAPSHOT_CELL_COUNT`
 pub(super) const MIN_SNAPSHOT_CELL_COUNT: u64 = 1 << 13;
@@ -1040,6 +1054,8 @@ impl Producer {
         row_set: &RowSet,
     ) {
         let mut failed = Vec::new();
+        // Subscribers that see the message alike are sent the same messages, written once.
+        let mut written: Vec<(SeenAs, Result<Vec<FlightData>, EncodeError>)> = Vec::new();
         for id in &state.active {
             let subscription = &state.subscriptions[id];
             if subscription.pending_initial_snapshot || subscription.pending_delete {
@@ -1061,23 +1077,39 @@ impl Producer {
                     subscription.reverse_viewport,
                 )
             };
-            let keys = |rows: &RowSet| viewport.map(|v| rows.sub_set_for_positions(v, reversed));
-            let client_view_prev = keys(prev_row_set);
-            let client_view = keys(row_set);
-            let messages = subscription_messages(
-                message,
-                &self.nullable,
-                &SubView {
-                    options: subscription.options,
-                    is_initial_snapshot: false,
-                    is_full_subscription: subscription.is_full_subscription(),
-                    viewport,
-                    reverse_viewport: subscription.reverse_viewport,
-                    keyspace_viewport_prev: client_view_prev.as_ref(),
-                    keyspace_viewport: client_view.as_ref(),
-                    subscribed_columns: columns,
-                },
-            );
+            let seen_as = SeenAs {
+                options: subscription.options,
+                is_full_subscription: subscription.is_full_subscription(),
+                viewport: viewport.cloned(),
+                reversed,
+                reverse_viewport: subscription.reverse_viewport,
+                columns: columns.cloned(),
+            };
+            let messages = match written.iter().find(|(seen, _)| *seen == seen_as) {
+                Some((_, messages)) => messages.clone(),
+                None => {
+                    let keys =
+                        |rows: &RowSet| viewport.map(|v| rows.sub_set_for_positions(v, reversed));
+                    let client_view_prev = keys(prev_row_set);
+                    let client_view = keys(row_set);
+                    let messages = subscription_messages(
+                        message,
+                        &self.nullable,
+                        &SubView {
+                            options: subscription.options,
+                            is_initial_snapshot: false,
+                            is_full_subscription: seen_as.is_full_subscription,
+                            viewport,
+                            reverse_viewport: subscription.reverse_viewport,
+                            keyspace_viewport_prev: client_view_prev.as_ref(),
+                            keyspace_viewport: client_view.as_ref(),
+                            subscribed_columns: columns,
+                        },
+                    );
+                    written.push((seen_as, messages.clone()));
+                    messages
+                }
+            };
             match messages {
                 Ok(messages) => subscription.listener.on_next(messages),
                 Err(problem) => {

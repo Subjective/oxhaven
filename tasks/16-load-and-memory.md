@@ -20,7 +20,7 @@ operation answers.
 | 16.2 | Tables from numpy, pandas and Python lists without per-cell Python work; `to_numpy` without extra copies; Arrow import without the GIL | done |
 | 16.3 | CSV read: Arrow builders instead of `Vec<Option<T>>` and a `String` per cell, columns in parallel | done |
 | 16.4 | Writable column sources: no previous-value record for appended rows, bulk appends, input table changes as row sets; Kafka JSON decoding and fetching | done |
-| 16.5 | Flight: DoGet streamed with backpressure, DoPut without the copy of every body and off the async workers, no sentinel rewrite of columns without nulls | planned |
+| 16.5 | Flight: DoGet streamed with backpressure, batch buffers written in bulk, uploaded columns joined in parallel off the async workers, one encode for alike Barrage subscribers | done |
 | 16.6 | Parquet: bounded cache of decoded row groups, partial reads of a row group for small ranges | planned |
 | 16.7 | Formulas with function calls in parallel pieces, static `update` of a filtered table without a slot map, release build settings | planned |
 

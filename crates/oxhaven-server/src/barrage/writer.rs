@@ -17,7 +17,10 @@ use oxhaven_proto::barrage::{
 use oxhaven_proto::flight::FlightData;
 
 use super::codec::{encode_row_set, encode_shift_data, ColumnSet};
-use crate::flight::{has_sentinel, record_batch_messages_with, BatchOptions, EncodeError};
+use crate::flight::{
+    has_sentinel, record_batch_messages_into, record_batch_messages_with, BatchOptions,
+    EncodeError, Sink,
+};
 
 /// The modified rows of one column and their new values, in row order.
 #[derive(Clone, Debug)]
@@ -452,15 +455,17 @@ fn snapshot_metadata(
     wrap(builder.finished_data())
 }
 
-/// The Flight messages of a snapshot for a `DoGet` or a `BarrageSnapshotRequest`. Without
-/// rows it is still one record batch, which carries the metadata.
+/// The Flight messages of a snapshot for a `DoGet` or a `BarrageSnapshotRequest`, handed to
+/// `sink` one at a time as they are written. Without rows it is still one record batch,
+/// which carries the metadata. Answers whether the sink wanted every message.
 ///
 /// Behavior: `io.deephaven.extensions.barrage.BarrageMessageWriterImpl.SnapshotView`
 pub fn snapshot_messages(
     message: &BarrageMessage,
     nullable: &[bool],
     view: &SnapshotView<'_>,
-) -> Result<Vec<FlightData>, EncodeError> {
+    sink: &mut Sink<'_>,
+) -> Result<bool, EncodeError> {
     let (client_added_rows, offsets) = match view.keyspace_viewport {
         Some(keyspace_viewport) => {
             let rows = keyspace_viewport.intersect(&message.rows_included);
@@ -490,7 +495,7 @@ pub fn snapshot_messages(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    record_batch_messages_with(
+    record_batch_messages_into(
         &data,
         &nullable,
         offsets.size() as usize,
@@ -498,5 +503,6 @@ pub fn snapshot_messages(
         metadata,
         true,
         false,
+        sink,
     )
 }

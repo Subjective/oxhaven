@@ -30,7 +30,7 @@ use tonic::Status;
 
 use super::codec::{decode_row_set, ColumnSet};
 use super::producer::{nullable_columns, Job, Listener, Producer, Scheduler, SubscriptionId};
-use super::snapshot::snapshot_request_messages;
+use super::snapshot::snapshot_request_messages_into;
 use super::writer::{batch_options, WireOptions};
 use crate::flight::{schema_message, wire_schema};
 use crate::hierarchical::{view_of, ViewOf, ViewSubscription};
@@ -475,14 +475,19 @@ impl Exchange {
                 }
                 let schema = wire_schema(table);
                 listener.on_next(vec![schema_message(&schema)]);
-                listener.on_next(snapshot_request_messages(
+                // each message goes out as soon as it is written
+                snapshot_request_messages_into(
                     table,
                     &nullable_columns(table, &schema),
                     request.columns.as_ref(),
                     request.viewport.as_ref(),
                     request.reverse_viewport,
                     request.options,
-                )?);
+                    &mut |message| {
+                        listener.on_next(vec![message]);
+                        true
+                    },
+                )?;
                 Ok(ExportValue::unit())
             })?;
         Ok(())

@@ -40,13 +40,9 @@ pub struct BrowserFlightGrpc {
 }
 
 impl BrowserFlightGrpc {
-    /// Must be called inside a tokio runtime: Barrage sends updates from its blocking
-    /// threads.
-    pub fn new(router: Arc<TicketRouter>) -> Self {
-        Self {
-            router,
-            barrage: Barrage::on_runtime(tokio::runtime::Handle::current()),
-        }
+    /// `barrage` is the one the Flight service serves subscriptions with.
+    pub fn new(router: Arc<TicketRouter>, barrage: Arc<Barrage>) -> Self {
+        Self { router, barrage }
     }
 }
 

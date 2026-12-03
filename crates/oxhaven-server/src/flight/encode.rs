@@ -21,6 +21,8 @@
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, ListArray, PrimitiveArray, UInt32Array,
 };
+use arrow::buffer::{BooleanBuffer, NullBuffer};
+use arrow::datatypes::ToByteSlice;
 use arrow::datatypes::{
     DataType, Date64Type, DurationNanosecondType, Float32Type, Float64Type, Int16Type, Int32Type,
     Int64Type, Int8Type, IntervalUnit, IntervalYearMonthType, Time64NanosecondType, TimeUnit,
@@ -28,7 +30,9 @@ use arrow::datatypes::{
 };
 use arrow::ipc;
 use flatbuffers::FlatBufferBuilder;
-use oxhaven_column::sentinel::nulls_to_sentinels;
+use oxhaven_column::sentinel::{
+    NULL_BYTE, NULL_CHAR, NULL_DOUBLE, NULL_FLOAT, NULL_INT, NULL_LONG, NULL_SHORT,
+};
 use oxhaven_proto::flight::FlightData;
 
 /// The number of rows in the first record batch of a snapshot, unless the client asks for
@@ -142,6 +146,20 @@ fn sent_elements(lists: &ListArray, limit: i64) -> Result<(Vec<i32>, ArrayRef), 
     Ok((ends, elements))
 }
 
+/// Calls `run(from, to)` for each run of rows `from..to` that `nulls` says are null.
+fn for_each_null_run(nulls: &NullBuffer, mut run: impl FnMut(usize, usize)) {
+    let mut row = 0;
+    for (start, end) in nulls.valid_slices() {
+        if start > row {
+            run(row, start);
+        }
+        row = end;
+    }
+    if row < nulls.len() {
+        run(row, nulls.len());
+    }
+}
+
 /// The data could not be written: a column has an Arrow type no column type maps to, or
 /// more bytes than a message can describe.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -179,28 +197,43 @@ fn bitmap_bytes(rows: usize) -> usize {
 }
 
 impl BatchWriter {
-    /// Adds a buffer and pads it to a multiple of 8 bytes.
+    /// Adds a buffer that `write` appends to the body, and pads it to a multiple of 8
+    /// bytes.
     ///
     /// Behavior: `BaseChunkWriter.BaseChunkInputStream#padBufferSize`, `#writePadBuffer`
-    fn buffer(&mut self, bytes: &[u8]) {
+    fn buffer_with(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
         let offset = self.body.len();
-        self.body.extend_from_slice(bytes);
-        self.body.resize(offset + bytes.len().div_ceil(8) * 8, 0);
+        write(&mut self.body);
+        let written = self.body.len() - offset;
+        self.body.resize(offset + written.div_ceil(8) * 8, 0);
         self.buffers.push(ipc::Buffer::new(
             offset as i64,
             (self.body.len() - offset) as i64,
         ));
     }
 
-    /// Adds a bitmap of `rows` bits, least significant bit first.
+    /// Adds a buffer of these bytes; see [`Self::buffer_with`].
+    fn buffer(&mut self, bytes: &[u8]) {
+        self.buffer_with(|body| body.extend_from_slice(bytes));
+    }
+
+    /// Adds a bitmap of the bits of `bits`, least significant bit first, in whole 64-bit
+    /// words, the bits past its end zero.
     ///
     /// Behavior: `BaseChunkWriter.SerContext`
-    fn bitmap(&mut self, rows: usize, bit: impl Fn(usize) -> bool) {
-        let mut bytes = vec![0u8; bitmap_bytes(rows)];
-        for row in (0..rows).filter(|&row| bit(row)) {
-            bytes[row / 8] |= 1 << (row % 8);
-        }
-        self.buffer(&bytes);
+    fn bitmap(&mut self, bits: &BooleanBuffer) {
+        let rows = bits.len();
+        self.buffer_with(|body| {
+            let offset = body.len();
+            // `sliced` starts at the first bit, copying only if that is not a byte's first
+            body.extend_from_slice(&bits.sliced().as_slice()[..rows.div_ceil(8)]);
+            if !rows.is_multiple_of(8) {
+                if let Some(last) = body.last_mut() {
+                    *last &= (1u8 << (rows % 8)) - 1;
+                }
+            }
+            body.resize(offset + bitmap_bytes(rows), 0);
+        });
     }
 
     /// Starts a column: its field node and its validity buffer, which is empty unless the
@@ -212,20 +245,82 @@ impl BatchWriter {
         let null_count = if nullable { array.null_count() } else { 0 };
         self.nodes
             .push(ipc::FieldNode::new(array.len() as i64, null_count as i64));
-        if null_count == 0 {
-            self.buffer(&[]);
-        } else {
-            self.bitmap(array.len(), |row| array.is_valid(row));
+        match array.nulls() {
+            Some(nulls) if null_count > 0 => self.bitmap(nulls.inner()),
+            _ => self.buffer(&[]),
         }
     }
 
+    /// The values of a primitive column, with `sentinel` in place of each null: Java holds
+    /// a null as its sentinel and writes the values of a chunk as they are.
+    ///
     /// Behavior: the `drainTo` of each primitive writer, for example
     /// `io.deephaven.extensions.barrage.chunk.IntChunkWriter.IntChunkInputStream#drainTo`,
-    /// which writes the chunk's values as they are, sentinels included
-    fn primitive<T: ArrowPrimitiveType>(&mut self, with_sentinels: &ArrayRef) {
-        let values: &PrimitiveArray<T> = with_sentinels.as_primitive();
-        // Arrow buffers and the wire are both little-endian
-        self.buffer(values.values().inner().as_slice());
+    /// which writes the chunk's values as they are, sentinels included;
+    /// `io.deephaven.util.QueryConstants` for the sentinels
+    fn primitive<T: ArrowPrimitiveType>(&mut self, array: &dyn Array, sentinel: T::Native) {
+        let array: &PrimitiveArray<T> = array.as_primitive();
+        self.buffer_with(|body| {
+            let start = body.len();
+            // Arrow buffers and the wire are both little-endian
+            body.extend_from_slice(array.values().inner().as_slice());
+            if let Some(nulls) = array.nulls().filter(|nulls| nulls.null_count() > 0) {
+                let width = std::mem::size_of::<T::Native>();
+                let sentinel = [sentinel];
+                let sentinel = sentinel.to_byte_slice();
+                for_each_null_run(nulls, |from, to| {
+                    for cell in
+                        body[start + from * width..start + to * width].chunks_exact_mut(width)
+                    {
+                        cell.copy_from_slice(sentinel);
+                    }
+                });
+            }
+        });
+    }
+
+    /// The offsets and the bytes of a `String` or `byte[]` column: the offsets start at 0
+    /// and a null cell has no bytes, whatever the array holds under it.
+    ///
+    /// Behavior: io.deephaven.extensions.barrage.chunk.VarBinaryChunkWriter
+    fn var_binary(&mut self, offsets: &[i32], data: &[u8], nulls: Option<&NullBuffer>) {
+        let rows = offsets.len().saturating_sub(1);
+        // the runs of cells that are not null, each sent as one range of bytes
+        let runs: Vec<(usize, usize)> = match nulls.filter(|nulls| nulls.null_count() > 0) {
+            Some(nulls) => nulls.valid_slices().collect(),
+            None if rows > 0 => vec![(0, rows)],
+            None => Vec::new(),
+        };
+        let at = |row: usize| offsets[row] as usize;
+        self.buffer_with(|body| {
+            if rows == 0 {
+                return;
+            }
+            body.reserve(4 * (rows + 1));
+            let mut push = |end: usize| body.extend_from_slice(&(end as i32).to_le_bytes());
+            push(0);
+            let (mut row, mut sent) = (0, 0usize);
+            for &(start, end) in &runs {
+                // null cells before the run
+                for _ in row..start {
+                    push(sent);
+                }
+                let base = at(start);
+                for cell in start..end {
+                    push(sent + at(cell + 1) - base);
+                }
+                sent += at(end) - base;
+                row = end;
+            }
+            for _ in row..rows {
+                push(sent);
+            }
+        });
+        self.buffer_with(|body| {
+            for &(start, end) in &runs {
+                body.extend_from_slice(&data[at(start)..at(end)]);
+            }
+        });
     }
 
     fn column(&mut self, array: &ArrayRef, nullable: bool) -> Result<(), EncodeError> {
@@ -265,36 +360,25 @@ impl BatchWriter {
             // Behavior: io.deephaven.extensions.barrage.chunk.BooleanChunkWriter
             DataType::Boolean => {
                 let values = array.as_boolean();
-                self.bitmap(values.len(), |row| {
-                    values.is_valid(row) && values.value(row)
-                });
+                match values.nulls() {
+                    Some(nulls) => self.bitmap(&(values.values() & nulls.inner())),
+                    None => self.bitmap(values.values()),
+                }
             }
             // Behavior: io.deephaven.extensions.barrage.chunk.VarBinaryChunkWriter
             // A `byte[]` is written by the same writer: its bytes where a string has
             // its UTF-8.
-            DataType::Utf8 | DataType::Binary => {
-                let values: Vec<Option<&[u8]>> = match array.as_string_opt::<i32>() {
-                    Some(strings) => strings
-                        .iter()
-                        .map(|value| value.map(str::as_bytes))
-                        .collect(),
-                    None => array.as_binary::<i32>().iter().collect(),
-                };
-                let mut offsets = Vec::with_capacity(4 * (values.len() + 1));
-                let mut data = Vec::new();
-                if !values.is_empty() {
-                    offsets.extend_from_slice(&0i32.to_le_bytes());
+            DataType::Utf8 | DataType::Binary => match array.as_string_opt::<i32>() {
+                Some(strings) => self.var_binary(
+                    strings.value_offsets(),
+                    strings.value_data(),
+                    strings.nulls(),
+                ),
+                None => {
+                    let bytes = array.as_binary::<i32>();
+                    self.var_binary(bytes.value_offsets(), bytes.value_data(), bytes.nulls())
                 }
-                for value in values {
-                    data.extend_from_slice(value.unwrap_or_default());
-                    let end = i32::try_from(data.len()).map_err(|_| {
-                        EncodeError("a string column is too large for one record batch".into())
-                    })?;
-                    offsets.extend_from_slice(&end.to_le_bytes());
-                }
-                self.buffer(&offsets);
-                self.buffer(&data);
-            }
+            },
             // The offsets of the cells, then the elements as a column of their own: a
             // field node, a validity buffer and the buffers of their type. A null cell is
             // told by the validity buffer alone, whether or not the client asked for
@@ -304,35 +388,29 @@ impl BatchWriter {
             DataType::List(_) => {
                 let (ends, elements) =
                     sent_elements(array.as_list::<i32>(), self.options.list_length_limit)?;
-                let mut offsets = Vec::with_capacity(4 * (ends.len() + 1));
-                if !ends.is_empty() {
-                    offsets.extend_from_slice(&0i32.to_le_bytes());
-                }
-                for end in ends {
-                    offsets.extend_from_slice(&end.to_le_bytes());
-                }
-                self.buffer(&offsets);
+                self.buffer_with(|body| {
+                    if !ends.is_empty() {
+                        body.reserve(4 * (ends.len() + 1));
+                        body.extend_from_slice(&0i32.to_le_bytes());
+                        body.extend_from_slice(ends.to_byte_slice());
+                    }
+                });
                 // The element field is nullable in every schema this server sends.
                 let validity =
                     !(self.options.element_sentinels && has_sentinel(elements.data_type()));
                 self.column(&elements, validity)?;
             }
-            other => {
-                let values = nulls_to_sentinels(array).map_err(|_| unsupported())?;
-                match other {
-                    DataType::Int8 => self.primitive::<Int8Type>(&values),
-                    DataType::UInt16 => self.primitive::<UInt16Type>(&values),
-                    DataType::Int16 => self.primitive::<Int16Type>(&values),
-                    DataType::Int32 => self.primitive::<Int32Type>(&values),
-                    DataType::Int64 => self.primitive::<Int64Type>(&values),
-                    DataType::Float32 => self.primitive::<Float32Type>(&values),
-                    DataType::Float64 => self.primitive::<Float64Type>(&values),
-                    DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                        self.primitive::<TimestampNanosecondType>(&values)
-                    }
-                    _ => return Err(unsupported()),
-                }
+            DataType::Int8 => self.primitive::<Int8Type>(array, NULL_BYTE),
+            DataType::UInt16 => self.primitive::<UInt16Type>(array, NULL_CHAR),
+            DataType::Int16 => self.primitive::<Int16Type>(array, NULL_SHORT),
+            DataType::Int32 => self.primitive::<Int32Type>(array, NULL_INT),
+            DataType::Int64 => self.primitive::<Int64Type>(array, NULL_LONG),
+            DataType::Float32 => self.primitive::<Float32Type>(array, NULL_FLOAT),
+            DataType::Float64 => self.primitive::<Float64Type>(array, NULL_DOUBLE),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                self.primitive::<TimestampNanosecondType>(array, NULL_LONG)
             }
+            _ => return Err(unsupported()),
         }
         Ok(())
     }
@@ -405,6 +483,7 @@ pub fn encode_batch(
         rows,
         false,
         BatchOptions::default(),
+        0,
     )
 }
 
@@ -412,6 +491,8 @@ pub fn encode_batch(
 /// batch then has one row, and every column is preceded by the field node and the
 /// buffers of a list of one element that holds the column's rows. A Barrage client asks
 /// for this when it cannot read columns of different lengths.
+///
+/// `capacity` is what the body is expected to take, which it is given up front.
 ///
 /// Behavior: `io.deephaven.extensions.barrage.BarrageMessageWriterImpl#setRecordBatchLength`,
 /// `io.deephaven.extensions.barrage.chunk.SingleElementListHeaderWriter`
@@ -422,9 +503,11 @@ fn encode_batch_with(
     rows: usize,
     as_lists: bool,
     options: BatchOptions,
+    capacity: usize,
 ) -> Result<EncodedBatch, EncodeError> {
     let mut writer = BatchWriter {
         options,
+        body: Vec::with_capacity(capacity),
         ..Default::default()
     };
     for (column, &nullable) in columns.iter().zip(nullable) {
@@ -503,15 +586,47 @@ pub fn record_batch_messages_with(
     send_empty: bool,
     as_lists: bool,
 ) -> Result<Vec<FlightData>, EncodeError> {
+    let mut messages = Vec::new();
+    record_batch_messages_into(
+        columns,
+        nullable,
+        rows,
+        options,
+        app_metadata,
+        send_empty,
+        as_lists,
+        &mut |message| {
+            messages.push(message);
+            true
+        },
+    )?;
+    Ok(messages)
+}
+
+/// Where messages go as they are written, one at a time: the call answers whether more
+/// are wanted, which they are not once the client has gone.
+pub type Sink<'a> = dyn FnMut(FlightData) -> bool + 'a;
+
+/// [`record_batch_messages_with`], handing each message to `sink` as soon as it is written
+/// instead of collecting them, so that only one is held at a time. Stops early, with
+/// `Ok(false)`, once the sink wants no more.
+#[allow(clippy::too_many_arguments)]
+pub fn record_batch_messages_into(
+    columns: &[ArrayRef],
+    nullable: &[bool],
+    rows: usize,
+    options: BatchOptions,
+    app_metadata: Vec<u8>,
+    send_empty: bool,
+    as_lists: bool,
+    sink: &mut Sink<'_>,
+) -> Result<bool, EncodeError> {
     if rows == 0 {
-        return Ok(if send_empty {
-            vec![flight_data(
-                encode_batch_with(columns, nullable, 0, 0, as_lists, options)?,
+        return Ok(!send_empty
+            || sink(flight_data(
+                encode_batch_with(columns, nullable, 0, 0, as_lists, options, 0)?,
                 app_metadata,
-            )]
-        } else {
-            Vec::new()
-        });
+            )));
     }
     let max_batch_size = match options.batch_size {
         0 => i32::MAX as usize,
@@ -523,20 +638,28 @@ pub fn record_batch_messages_with(
     };
     let mut batch_size = INITIAL_BATCH_SIZE.min(max_batch_size);
     let mut app_metadata = Some(app_metadata);
-    let mut messages = Vec::new();
     let mut offset = 0;
+    // the body bytes per row of the batch before, to size the next one's body
+    let mut body_per_row: usize = 0;
     while offset < rows {
         let count = batch_size.min(rows - offset);
-        let batch = encode_batch_with(columns, nullable, offset, count, as_lists, options)?;
+        let capacity = body_per_row.saturating_mul(count);
+        let batch = encode_batch_with(
+            columns, nullable, offset, count, as_lists, options, capacity,
+        )?;
+        body_per_row = batch.body.len().div_ceil(count);
         let size =
             batch.header.len() + batch.body.len() + app_metadata.as_ref().map_or(0, Vec::len);
         if size < max_message_size || batch_size == 1 {
-            messages.push(flight_data(batch, app_metadata.take().unwrap_or_default()));
+            let wanted = sink(flight_data(batch, app_metadata.take().unwrap_or_default()));
+            if !wanted {
+                return Ok(false);
+            }
             offset += count;
         }
         if let Some(row_limit) = max_message_size.checked_div(size / count) {
             batch_size = max_batch_size.min(((row_limit as f64 * 0.9) as usize).max(1));
         }
     }
-    Ok(messages)
+    Ok(true)
 }

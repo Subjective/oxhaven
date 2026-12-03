@@ -170,3 +170,36 @@ What is left after the load is about the table: 2,000,000 rows of nine columns h
 bound: with `--cycle-ms 100` the case takes 2.0 s instead of 2.4 s. Input tables now record
 a cycle's changes as row sets, so that an append of many rows is one range, not a key at a
 time.
+
+## After 16.5: Arrow Flight uploads and downloads
+
+Two cases measure the client paths, run from the benchmark process rather than the console:
+`import_table` uploads the six columns as a pyarrow table of 65,536-row batches
+(`Session.import_table`, a Flight `DoPut`), and `to_arrow` reads the `empty_table_update`
+table back (`Table.to_arrow`, a Flight `DoGet`). `bench/results/2026-12-03-load-16.5-before.json`
+is main before 16.5, `bench/results/2026-12-03-load-16.5.json` after it with Java beside it,
+three runs each, medians below.
+
+| case | Java s | before s | after s | Java before / peak / after MB | Oxhaven before / peak / after MB, before 16.5 | after 16.5 |
+| --- | ---: | ---: | ---: | --- | --- | --- |
+| `import_table` | 1.22 | 0.12 | 0.14 | 402 / 724 / 724 | 57 / 219 / 140 | 57 / 220 / 143 |
+| `to_arrow` | 0.90 | 0.20 | 0.16 | 665 / 813 / 814 | 218 / 411 / 185 | 219 / 359 / 179 |
+
+A `DoGet` used to write every message of the table before sending the first, into a queue
+without a limit. Now each message is written when the one before it is taken: at most two wait
+for the client, and a slow client holds the writing back. The writer copies bitmaps, values and
+string bytes in bulk instead of a row at a time, without first making a copy of each column
+with Java's null values in it. That took 50 MB off the peak and a fifth off the time.
+
+An upload did not change in time or memory. Its batches are now decoded, and joined into the
+table's columns, on blocking threads instead of the threads that serve every call, and the
+columns are joined in parallel. Reading each message's bytes in place instead of copying them
+was tried and dropped: the bytes keep alive the receive buffer they were cut from, which
+raised the peak to 308 MB. Giving each column of a batch its own copy, so that each could be
+let go once joined, raised it to 240 MB. A larger HTTP/2 window (adaptive) changed neither case.
+
+Also in 16.5: an update of a subscribed table is written once for all subscribers that see it
+alike (same options, viewport and columns) instead of once for each; the schemas of uploaded
+tables and the preview columns are found in a map instead of a list scanned on every call;
+the Flight and browser services share one Barrage, so a table has one producer whichever way
+its subscribers came; and an upload whose session ended stops reading, as Java closes the call.

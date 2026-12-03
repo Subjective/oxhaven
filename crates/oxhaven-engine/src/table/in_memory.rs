@@ -3,11 +3,11 @@
 use super::{arrange_columns, failure, reads_through, QueryTable, TableSpec};
 use arrow::array::{new_empty_array, ArrayRef};
 use arrow::record_batch::RecordBatch;
-use oxhaven_column::FlatSource;
+use oxhaven_column::{parallel, FlatSource};
 use oxhaven_contracts::rowset::RowSet;
 use oxhaven_contracts::schema::{ColumnDefinition, TableDefinition};
 use oxhaven_contracts::table::{ColumnSource, TableFailure};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A static table holding the rows of `batches`, in order, at row keys `0..size`.
 ///
@@ -19,7 +19,7 @@ pub fn in_memory_table(
     definition: TableDefinition,
     batches: &[RecordBatch],
 ) -> Result<Arc<QueryTable>, TableFailure> {
-    static_table(definition, batches, false)
+    static_table(definition, batches.to_vec(), false)
 }
 
 /// As [`in_memory_table`], for the rows a client uploaded. Java keeps those behind a row
@@ -30,35 +30,47 @@ pub fn in_memory_table(
 /// Behavior: the table of io.deephaven.server.arrow.ArrowFlightUtil.DoPutObserver, an
 /// io.deephaven.extensions.barrage.table.BarrageRedirectedTable whose columns are
 /// io.deephaven.engine.table.impl.sources.WritableRedirectedColumnSource
+///
+/// The table takes the batches: each column's parts are let go as soon as they are joined.
 pub fn uploaded_table(
     definition: TableDefinition,
-    batches: &[RecordBatch],
+    batches: Vec<RecordBatch>,
 ) -> Result<Arc<QueryTable>, TableFailure> {
     static_table(definition, batches, true)
 }
 
 fn static_table(
     definition: TableDefinition,
-    batches: &[RecordBatch],
+    batches: Vec<RecordBatch>,
     redirected: bool,
 ) -> Result<Arc<QueryTable>, TableFailure> {
     let declared: Vec<&ColumnDefinition> = definition.columns().iter().collect();
-    let arranged = batches
-        .iter()
-        .map(|batch| arrange_columns(&declared, batch))
-        .collect::<Result<Vec<_>, _>>()?;
     let size: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    // the parts of each column, in batch order
+    let mut parts: Vec<Vec<ArrayRef>> = declared
+        .iter()
+        .map(|_| Vec::with_capacity(batches.len()))
+        .collect();
+    for batch in batches {
+        for (index, part) in arrange_columns(&declared, &batch)?.into_iter().enumerate() {
+            parts[index].push(part);
+        }
+    }
+    // Each column is joined on its own thread, and its parts are dropped once it is.
+    let parts: Vec<Mutex<Vec<ArrayRef>>> = parts.into_iter().map(Mutex::new).collect();
+    let joined = parallel::map_pieces(declared.len(), |index| {
+        let parts =
+            std::mem::take(&mut *parts[index].lock().unwrap_or_else(PoisonError::into_inner));
+        if parts.is_empty() {
+            return Ok(new_empty_array(&declared[index].column_type.arrow_type()));
+        }
+        let parts: Vec<&dyn arrow::array::Array> = parts.iter().map(AsRef::as_ref).collect();
+        arrow::compute::concat(&parts).map_err(|e| failure(e.to_string()))
+    });
 
     let mut columns: Vec<Arc<dyn ColumnSource>> = Vec::with_capacity(declared.len());
-    for (index, column) in declared.iter().enumerate() {
-        let parts: Vec<&dyn arrow::array::Array> =
-            arranged.iter().map(|batch| batch[index].as_ref()).collect();
-        let values: ArrayRef = if parts.is_empty() {
-            new_empty_array(&column.column_type.arrow_type())
-        } else {
-            arrow::compute::concat(&parts).map_err(|e| failure(e.to_string()))?
-        };
-        let source = FlatSource::new(column.column_type.clone(), values)?;
+    for (column, values) in declared.iter().zip(joined) {
+        let source = FlatSource::new(column.column_type.clone(), values?)?;
         columns.push(if redirected {
             reads_through(source)
         } else {

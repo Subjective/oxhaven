@@ -646,6 +646,63 @@ fn clients_hold_the_rows_of_the_table_after_every_propagation() {
     assert!(deltas > 1000, "the test saw few messages: {deltas}");
 }
 
+/// Subscribers that see an update alike are sent the same messages, written once; each
+/// still holds the rows of the table.
+#[test]
+fn alike_subscribers_share_the_messages_of_an_update() {
+    let stepper = SteppedUpdateGraph::new();
+    let graph: Arc<dyn UpdateGraph> = stepper.clone();
+    let mut random = RandomUpdates::new(7);
+    let definition = definition(&[("Sym", ColumnType::String), ("N", ColumnType::Int)]);
+    let initial = RowSet::from_keys([2, 3, 7, 11]);
+    let columns = definition
+        .columns()
+        .iter()
+        .map(|column| random.values(&column.column_type, initial.size()))
+        .collect();
+    let source = ScriptedTable::new(graph, definition, initial, columns);
+    let table: Arc<dyn Table> = source.table();
+    let scheduler = Arc::new(ManualScheduler::default());
+    let producer = Producer::new(table.clone(), scheduler.clone(), 0);
+    let viewport = || Some(RowSet::from_range(0, 2));
+    let mut subscribers = [
+        Subscriber::new(&producer, None, false, None),
+        Subscriber::new(&producer, None, false, None),
+        Subscriber::new(&producer, viewport(), false, None),
+        Subscriber::new(&producer, viewport(), false, None),
+        Subscriber::new(&producer, viewport(), true, None),
+    ];
+    scheduler.drain();
+    for subscriber in subscribers.iter_mut() {
+        subscriber.catch_up(&table, "at first");
+    }
+    let mut shared = 0;
+    for cycle in 0..20 {
+        source.push(random.next_change(&*table, 4));
+        stepper.run_cycle();
+        scheduler.drain();
+        let bodies = |index: usize| -> Vec<*const u8> {
+            let messages = subscribers[index].collector.messages.lock().unwrap();
+            messages
+                .iter()
+                .map(|message| message.data_body.as_ptr())
+                .collect()
+        };
+        let (full, view, reversed) = (bodies(0), bodies(2), bodies(4));
+        assert_eq!(full, bodies(1), "cycle {cycle}");
+        assert_eq!(view, bodies(3), "cycle {cycle}");
+        assert!(
+            reversed.iter().all(|body| !view.contains(body)),
+            "cycle {cycle}"
+        );
+        shared += full.len();
+        for (index, subscriber) in subscribers.iter_mut().enumerate() {
+            subscriber.catch_up(&table, &format!("subscriber {index}, cycle {cycle}"));
+        }
+    }
+    assert!(shared > 10, "the test saw few messages: {shared}");
+}
+
 /// A table that fails ends its subscriptions with the error Java gives for any failure
 /// that is not a status: the id of a log entry.
 /// A `byte[]` column is stored as a list and sent as `Binary`, a null element as the byte
