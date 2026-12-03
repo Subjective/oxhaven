@@ -60,10 +60,11 @@ _blink, _pub = table_publisher("b", {{"K": _dht.long, "Sym": _dht.string, "L": _
                                      "S4": _dht.string, "S5": _dht.string}})
 res = _blink.view({columns!r}).{op}
 _b = 0
-_formulas = ["K = ii", "Sym = `k` + ii", "L = ii * 3 + _b", "D = ii * 1.5 + _b",
-             "S = `s` + ((ii + _b) % 1000)", "Root = `r` + (long) (ii / 4)", "V = (int) (ii % 4)",
-             "S2 = `venue` + ((ii + _b) % 10)", "S3 = `acct` + ((ii * 7 + _b) % 100000)",
-             "S4 = `ord-` + ii + `-` + _b", "S5 = (ii + _b) % 2 == 0 ? `NEW` : `FILLED`"]
+_off = 0
+_formulas = ["I = ii + _off", "K = I", "Sym = `k` + I", "L = I * 3 + _b", "D = I * 1.5 + _b",
+             "S = `s` + ((I + _b) % 1000)", "Root = `r` + (long) (I / 4)", "V = (int) (I % 4)",
+             "S2 = `venue` + ((I + _b) % 10)", "S3 = `acct` + ((I * 7 + _b) % 100000)",
+             "S4 = `ord-` + I + `-` + _b", "S5 = (I + _b) % 2 == 0 ? `NEW` : `FILLED`"]
 _warm = empty_table(10).update(_formulas)
 _used = 0
 _mem = empty_table(1).update("U = _used")
@@ -72,8 +73,13 @@ del _warm
 
 BATCH = """
 _b = {b}
+_off = {off}
 _pub.add(empty_table({n}).update(_formulas))
 """
+
+# Rows published at a time, so that a batch of tens of millions of rows does not have to fit
+# in memory at once beside the aggregation.
+CHUNK = 1_000_000
 
 MEASURE = """
 try:
@@ -114,19 +120,23 @@ def run_case(kind: str, name: str, args, log) -> dict:
         rss0 = rss_kb(proc.pid) * 1024
         expect = 0 if name == "none" else args.groups
         for b in range(args.batches):
-            s.run_script(BATCH.format(n=args.groups, b=b))
-            # A batch is taken in the next cycle; wait for the result to have every group
-            # and then a few cycles, so that the next batch comes in a cycle of its own.
-            deadline = time.monotonic() + 300
-            while True:
-                try:
-                    s.run_script(f"assert res.size == {expect}")
-                    break
-                except Exception:
-                    if time.monotonic() > deadline:
-                        raise
-                    time.sleep(0.05)
-            time.sleep(2.5)
+            for off in range(0, args.groups, CHUNK):
+                n = min(CHUNK, args.groups - off)
+                s.run_script(BATCH.format(n=n, b=b, off=off))
+                # A chunk is taken in the next cycle; wait for the result to have its groups
+                # and then a cycle, so that the next chunk comes in a cycle of its own.
+                want = 0 if expect == 0 else (off + n if b == 0 else expect)
+                deadline = time.monotonic() + 300
+                while True:
+                    try:
+                        s.run_script(f"assert res.size == {want}")
+                        break
+                    except Exception:
+                        if time.monotonic() > deadline:
+                            raise
+                        time.sleep(0.05)
+                time.sleep(1.2)
+            time.sleep(1.5)
         time.sleep(3.0)
         rss1 = rss_kb(proc.pid) * 1024
         heap1 = heap_bytes(s)

@@ -6,6 +6,7 @@ use super::operator::{
 };
 use super::slot_source::ResultColumn;
 use super::values::{failure, Run, Runs, Values};
+use crate::ops::resize_gently;
 use crate::update::modified_pre_shift;
 use arrow::array::{ArrayRef, UInt64Array};
 use oxhaven_contracts::graph::locked;
@@ -492,9 +493,9 @@ impl Aggregator {
         for column in &mut self.ops {
             column.plan.op.ensure_slots(slots);
         }
-        self.row_counts.resize(slots, 0);
-        self.seen.resize(slots, false);
-        self.chunk_index.resize(slots, NOT_IN_CHUNK);
+        resize_gently(&mut self.row_counts, slots, 0);
+        resize_gently(&mut self.seen, slots, false);
+        resize_gently(&mut self.chunk_index, slots, NOT_IN_CHUNK);
         if let Some(group_rows) = &mut self.group_rows {
             group_rows.resize(slots, RowSet::empty());
         }

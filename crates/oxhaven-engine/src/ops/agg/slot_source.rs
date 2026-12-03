@@ -170,7 +170,7 @@ impl SlotSource {
         let batch = state.add_batch(values)?;
         let end = keys.iter().max().map_or(0, |&k| k as usize + 1);
         if state.places.len() < end {
-            state.places.resize(end, NULL_PLACE);
+            crate::ops::resize_gently(&mut state.places, end, NULL_PLACE);
         }
         let State {
             places,

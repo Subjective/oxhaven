@@ -421,7 +421,7 @@ impl Marks {
             return false;
         }
         if self.state.len() <= slot {
-            self.state.resize(slot + 1, 0);
+            crate::ops::resize_gently(&mut self.state, slot + 1, 0);
         }
         let before = self.state[slot];
         if before == 0 {
@@ -453,7 +453,7 @@ impl Marks {
     /// Makes [`Marks::note`] of slots below `slots` not grow the marks.
     pub(super) fn reserve(&mut self, slots: usize) {
         if self.state.len() < slots {
-            self.state.resize(slots, 0);
+            crate::ops::resize_gently(&mut self.state, slots, 0);
         }
     }
 

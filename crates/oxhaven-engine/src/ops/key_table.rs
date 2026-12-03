@@ -123,8 +123,10 @@ fn failure(message: impl Into<String>) -> TableFailure {
 
 /// One entry of the open-addressed table: a slot and, to compare against, its key's bits
 /// for [`Layout::Word`] or its key's hash otherwise (from which growing the table
-/// places it again without reading the key).
+/// places it again without reading the key). Packed to 12 bytes: the table has a bucket for
+/// every key and a third as many again.
 #[derive(Clone, Copy)]
+#[repr(C, packed(4))]
 struct Bucket {
     tag: u64,
     slot: u32,
@@ -149,7 +151,7 @@ const SEEDS: [u64; 4] = [
 /// Rows hashed at a time, before their buckets are probed.
 const BLOCK: usize = 256;
 
-/// How many rows ahead a bucket is read early, and from how many buckets on (16 bytes
+/// How many rows ahead a bucket is read early, and from how many buckets on (12 bytes
 /// each) that is worth doing.
 const AHEAD: usize = 8;
 
@@ -751,7 +753,9 @@ impl KeyTable {
         if !insert {
             return NO_SLOT;
         }
+        crate::ops::reserve_gently(bytes, key.len());
         bytes.extend_from_slice(key);
+        crate::ops::reserve_gently(ends, 1);
         ends.push(bytes.len());
         self.place(at, hash)
     }
@@ -761,9 +765,13 @@ impl KeyTable {
     fn place(&mut self, at: usize, tag: u64) -> u32 {
         let slot = self.next_slot();
         self.buckets[at] = Bucket { tag, slot };
-        // At most half full, so that probes stay short.
+        // At most half full while the table fits in cache, so that probes stay short; at
+        // most three quarters full beyond, as Java's aggregation hash tables
+        // (AggregationControl#getMaximumLoadFactor), where memory counts for more than
+        // the extra probes, which a miss to memory costs the same either way.
         let stored = self.slots - usize::from(self.null_slot.is_some());
-        if 2 * stored > self.buckets.len() {
+        let len = self.buckets.len();
+        if (len < LARGE && 2 * stored > len) || 4 * stored > 3 * len {
             self.grow();
         }
         slot
