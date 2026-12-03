@@ -220,3 +220,36 @@ fn a_column_written_once_from_the_first_key_reads_as_one_written_by_keys() {
         ints(&[Some(1), Some(21), Some(12)]).as_ref()
     );
 }
+
+/// Every key written again in each cycle, as a `last_by` of a blink table does: the
+/// values of a cycle before the last are freed, not kept until a compaction, and previous
+/// values read what the cycle before wrote.
+#[test]
+fn values_no_key_shows_any_more_are_freed_once_no_previous_value_needs_them() {
+    let clock = ManualClock::idle();
+    let source = SlotSource::new(ColumnType::Int, Some(clock.clone()));
+    let keys: Vec<RowKey> = (0..3000).collect();
+    let values = |cycle: i32| -> Vec<Option<i32>> {
+        (0..3000)
+            .map(|key| (key % 7 != 0).then_some(key * 10 + cycle))
+            .collect()
+    };
+    for cycle in 0..5 {
+        clock.start_cycle();
+        source.fill_by_keys(&keys, &ints(&values(cycle))).unwrap();
+        let before = if cycle == 0 {
+            vec![None; 3000]
+        } else {
+            values(cycle - 1)
+        };
+        assert_eq!(read(&source, &keys, true), before, "cycle {cycle}");
+        assert_eq!(read(&source, &keys, false), values(cycle), "cycle {cycle}");
+        clock.finish_cycle();
+        let state = source.state.read().unwrap();
+        assert!(
+            state.stored <= 2 * 3000,
+            "cycle {cycle}: {} values stored for 3000 keys",
+            state.stored
+        );
+    }
+}
