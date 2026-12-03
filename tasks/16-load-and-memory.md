@@ -1,6 +1,6 @@
 # 16 Load time and memory
 
-- **Status:** in progress
+- **Status:** done
 - **Branch:** `claude/project-thread-u2ku9y` (one pull request at a time)
 - **Needs:** nothing open
 - **Benchmark:** `bench/load.py` (`docs/LOAD.md`), with `bench/bench.py` for operations it touches
