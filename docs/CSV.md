@@ -19,7 +19,11 @@ point.
    that reached the end ("The rules" below). Which type a column gets depends on the order
    of its cells, so only the same chain gives the same answers.
 3. **A CSV table is loaded whole**, as in Java: one in-memory column per column of the
-   file, row keys `0..size`, static. It does not use `oxhaven-engine::source`.
+   file, row keys `0..size`, static. It does not use `oxhaven-engine::source`. The file is
+   cut into the cells of each column, then freed; the columns are typed on several threads
+   (`oxhaven_column::parallel`), and each column's cells are freed once its values are
+   made. A `String` column is the text of its cells as they were cut, without a copy. If
+   several columns fail, the error is that of the first, as when they are typed in turn.
 4. **The crate is `oxhaven-csv`**: `read(path, &ReadOptions)`, `read_bytes(input,
    &ReadOptions)` and `write(table, path, columns, zone)`, with the error enum of
    `docs/STORAGE.md` ("Errors"). It depends on the engine and not on the server.
@@ -97,6 +101,7 @@ the `DHError` in Python.
 | --- | --- |
 | A date-time cell in a zone whose offset changes (`ET`, `Europe/London`). Zones with one offset (`UTC`, `Etc/GMT+5`, `SystemV/EST5`) are read. The engine has no time zone rules; the Python package's are Python's | `io.deephaven.csv.DeephavenTimeZoneParser#tryParse` |
 | A file that is not UTF-8. Java reads bytes, and makes U+FFFD of a malformed sequence only where it builds a string | `io.deephaven.csv.reading.cells.DelimitedCellGrabber#grabNext` |
+| A `String` column of more than 2 GiB of text, which an Arrow string column cannot hold. Java holds a string per cell | `io.deephaven.csv.sinks.Sink#write` |
 | A path that is a URL other than a plain `file:` one | `io.deephaven.csv.CsvTools#readCsv(URL, CsvSpecs)` |
 | A path that ends in `.zip`, `.bz2`, `.gz`, `.7z`, `.zst` or `.tar`, which Java unpacks | `io.deephaven.engine.util.PathUtil#open` |
 | A decimal number of more than nineteen digits whose exponent has more digits than Java adds up, when the short exponent is one a `double` can have. Java then makes a wrong value by an algorithm that is not here. It takes hundreds of zeros to write one | `ch.randelshofer.fastdoubleparser.JavaDoubleParser#parseDouble` |

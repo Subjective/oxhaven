@@ -280,7 +280,7 @@ impl CellColumn {
     /// The cells are UTF-8: the input is, and a cell starts and ends next to an ASCII byte
     /// or at an end of the input, and loses only ASCII bytes (blanks, quotes).
     pub(crate) fn into_strings(self) -> Result<StringArray, CsvError> {
-        let Ends::Narrow(ends) = self.ends else {
+        let Ends::Narrow(mut ends) = self.ends else {
             // Java's column holds a Java string per cell and has no such limit
             return Err(not_ported(
                 "io.deephaven.csv.sinks.Sink#write",
@@ -290,6 +290,7 @@ impl CellColumn {
         let rows = ends.len() - 1;
         let valid = BooleanBuffer::collect_bool(rows, |row| ends[row + 1] > ends[row]);
         let nulls = Some(NullBuffer::new(valid)).filter(|nulls| nulls.null_count() > 0);
+        ends.shrink_to_fit();
         let offsets = OffsetBuffer::new(ScalarBuffer::from(ends));
         let mut bytes = self.bytes;
         bytes.shrink_to_fit();
@@ -374,7 +375,10 @@ impl RowAppender<'_, '_> {
         }
         // a twentieth more than the guess, for rows longer than the first ones
         let estimate = left as f64 / read as f64 * rows as f64 * 1.05;
-        let more = (estimate.ceil() as usize).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+        // and no more rows than there are bytes left, or than are still to be read
+        let more = (estimate.ceil() as usize)
+            .min(left)
+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
         for column in &mut self.columns {
             let bytes = column.bytes.len() as f64 / rows as f64 * more as f64;
             column.reserve(more, bytes.ceil() as usize);
