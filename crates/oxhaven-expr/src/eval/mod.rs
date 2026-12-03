@@ -106,14 +106,18 @@ pub(crate) struct CompiledFormula {
     checked: Checked,
     /// Whether the formula is [`row_by_row`].
     row_by_row: bool,
+    /// Whether the formula is [`per_row`], and so may be evaluated in pieces.
+    per_row: bool,
 }
 
 impl CompiledFormula {
     pub(crate) fn new(checked: Checked) -> Self {
         let row_by_row = checked.arrays.is_empty() && row_by_row(&checked.root);
+        let per_row = checked.arrays.is_empty() && per_row(&checked.root);
         Self {
             checked,
             row_by_row,
+            per_row,
         }
     }
 }
@@ -157,12 +161,87 @@ fn row_by_row(expr: &Typed) -> bool {
     }
 }
 
+/// Whether the value of `expr` in a row depends on nothing but the values of its columns
+/// and row variables in that row, and computing it keeps no state and gives the same value
+/// every time: [`row_by_row`] formulas, and also those that call functions of that kind.
+/// Such a formula gives the same values, and fails in the same way, whether its rows are
+/// evaluated together or in pieces. Unlike [`row_by_row`], it says nothing about computing
+/// a function for rows that do not need it, which could fail or take memory where Java
+/// never calls it.
+///
+/// Left out: the clock and the random functions, whose values depend on when and how often
+/// they are called; functions of other languages, which may keep state; the functions of
+/// vectors and arrays, and the operators applied to their elements.
+///
+/// Behavior: as for [`row_by_row`]: Java evaluates a formula column in parallel chunks
+/// unless it calls Python (`DhFormulaColumn#isParallelizable`).
+fn per_row(expr: &Typed) -> bool {
+    let all = |arguments: &[Typed]| arguments.iter().all(per_row);
+    match &expr.node {
+        Node::Column(_) | Node::RowVariable(_) | Node::Literal(_) | Node::Null => true,
+        Node::Negate(operand)
+        | Node::Not(operand)
+        | Node::Cast(operand)
+        | Node::Widen(operand)
+        | Node::IsNull(operand)
+        | Node::ObjectText(operand)
+        | Node::NewString(operand)
+        | Node::ToObject(operand)
+        | Node::FromObject(operand)
+        | Node::ObjectString(operand)
+        | Node::DayOfWeek {
+            number: operand, ..
+        } => per_row(operand),
+        Node::Arithmetic { left, right, .. }
+        | Node::Compare { left, right, .. }
+        | Node::Logical { left, right, .. }
+        | Node::BooleanBitwise { left, right, .. }
+        | Node::Concat { left, right }
+        | Node::ObjectEquals { left, right } => per_row(left) && per_row(right),
+        Node::Ternary {
+            condition,
+            if_true,
+            if_false,
+        } => per_row(condition) && per_row(if_true) && per_row(if_false),
+        Node::Big { arguments, .. } => all(arguments),
+        Node::Call { kernel, arguments } => {
+            !kernel.is_volatile() && !matches!(kernel, Kernel::Vector(_)) && all(arguments)
+        }
+        Node::StringMethod {
+            receiver,
+            arguments,
+            ..
+        } => per_row(receiver) && all(arguments),
+        Node::ColumnArray(_) | Node::External { .. } | Node::Elementwise { .. } => false,
+    }
+}
+
+/// The `length` values of `numbers` from position `offset`: the positions or the keys of
+/// the rows of a piece, made for that piece alone.
+fn numbers_at(numbers: &RowSet, offset: usize, length: usize) -> Int64Array {
+    match numbers.as_single_range() {
+        Some(range) => {
+            let first = range.first() + offset as i64;
+            Int64Array::from_iter_values(first..first + length as i64)
+        }
+        None => {
+            let start = offset as u64;
+            let part = numbers.sub_set_by_position_range(start, start + length as u64);
+            Int64Array::from_iter_values(part.iter())
+        }
+    }
+}
+
 /// The columns and row variables of a formula evaluated in pieces, for all its rows.
 struct Pieces<'a> {
     root: &'a Typed,
+    /// Whether the formula is [`row_by_row`].
+    row_by_row: bool,
     columns: &'a [ArrayRef],
-    positions: Option<&'a Int64Array>,
-    keys: Option<&'a Int64Array>,
+    /// The position of each row, when the formula uses `i` or `ii`.
+    positions: Option<&'a RowSet>,
+    /// The key of each row, when the formula uses `k`.
+    keys: Option<&'a RowSet>,
     rows: usize,
 }
 
@@ -175,11 +254,13 @@ impl Pieces<'_> {
                 .iter()
                 .map(|column| column.slice(offset, length))
                 .collect(),
-            positions: self.positions.map(|values| values.slice(offset, length)),
-            keys: self.keys.map(|values| values.slice(offset, length)),
+            positions: self
+                .positions
+                .map(|positions| numbers_at(positions, offset, length)),
+            keys: self.keys.map(|keys| numbers_at(keys, offset, length)),
             arrays: Vec::new(),
             rows: length,
-            row_by_row: true,
+            row_by_row: self.row_by_row,
         };
         evaluate(self.root, &batch).ok()
     }
@@ -234,7 +315,7 @@ impl Pieces<'_> {
     }
 }
 
-/// Evaluates a [`row_by_row`] formula a piece of [`PIECE_ROWS`] rows at a time, on the
+/// Evaluates a [`per_row`] formula a piece of [`PIECE_ROWS`] rows at a time, on the
 /// threads `oxhaven_column::parallel` allows, with the pieces in row order in the result.
 /// `None` when a piece fails: the caller then evaluates all rows in one pass, which
 /// reports the failure that pass has always reported, whichever piece failed first here.
@@ -310,7 +391,7 @@ impl Formula for CompiledFormula {
                     without_null_values(values)
                 })
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         // Behavior: `DhFormulaColumn#generateFillChunkHelper`: the positions are those of
         // the rows in the table's row set, the previous one for previous values.
         let positions = if self.checked.positions {
@@ -323,20 +404,16 @@ impl Formula for CompiledFormula {
             let whole =
                 rows.as_single_range().is_some() && rows.as_single_range() == all.as_single_range();
             if whole {
-                Some(Int64Array::from_iter_values(0..size as i64))
+                Some(RowSet::flat(size as u64))
             } else {
-                let positions = all.invert(rows).map_err(|_| {
+                Some(all.invert(rows).map_err(|_| {
                     failure("a formula with i or ii was given rows the table lacks")
-                })?;
-                Some(Int64Array::from_iter_values(positions.iter()))
+                })?)
             }
         } else {
             None
         };
-        let keys = self
-            .checked
-            .keys
-            .then(|| Int64Array::from_iter_values(rows.iter()));
+        let keys = self.checked.keys.then_some(rows);
         let arrays = self
             .checked
             .arrays
@@ -357,26 +434,27 @@ impl Formula for CompiledFormula {
                 )))
             })
             .collect::<Result<_, TableFailure>>()?;
-        let batch = Batch {
-            columns,
-            positions,
-            keys,
-            arrays,
-            rows: size,
-            row_by_row: self.row_by_row,
-        };
-        if self.row_by_row && size > PIECE_ROWS {
+        if self.per_row && size > PIECE_ROWS {
             let pieces = Pieces {
                 root: &self.checked.root,
-                columns: &batch.columns,
-                positions: batch.positions.as_ref(),
-                keys: batch.keys.as_ref(),
+                row_by_row: self.row_by_row,
+                columns: &columns,
+                positions: positions.as_ref(),
+                keys,
                 rows: size,
             };
             if let Some(values) = in_pieces(&pieces) {
                 return Ok(values);
             }
         }
+        let batch = Batch {
+            columns,
+            positions: positions.map(|positions| numbers_at(&positions, 0, size)),
+            keys: keys.map(|keys| numbers_at(keys, 0, size)),
+            arrays,
+            rows: size,
+            row_by_row: self.row_by_row,
+        };
         evaluate(&self.checked.root, &batch)
     }
 }
@@ -617,17 +695,18 @@ fn evaluate(expr: &Typed, batch: &Batch) -> Result<ArrayRef, TableFailure> {
             match variable {
                 // Behavior: `DhFormulaColumn#generateIntSize`: `i` is the position as an
                 // `int`, and a position beyond the `int` range fails.
-                RowVariable::I => positions()
-                    .iter()
-                    .map(|position| {
-                        i32::try_from(position.expect("no nulls"))
-                            .map(Some)
-                            .map_err(|_| {
-                                failure("FormulaColumn i usage: size exceeds Integer.MAX_VALUE")
-                            })
-                    })
-                    .collect::<Result<Int32Array, _>>()
-                    .map(erase),
+                RowVariable::I => {
+                    let positions = positions().values();
+                    if positions.iter().any(|&position| position > i32::MAX.into()) {
+                        return Err(failure(
+                            "FormulaColumn i usage: size exceeds Integer.MAX_VALUE",
+                        ));
+                    }
+                    // Positions are not negative, and none is beyond the `int` range.
+                    Ok(erase(Int32Array::from_iter_values(
+                        positions.iter().map(|&position| position as i32),
+                    )))
+                }
                 RowVariable::Ii => Ok(erase(positions().clone())),
                 RowVariable::K => Ok(erase(
                     batch.keys.clone().expect("the checker asked for them"),
@@ -991,9 +1070,9 @@ fn ternary(
     // Branches that have no effects can be computed for every row and chosen from. If one
     // fails, the rows that take it decide below.
     if batch.row_by_row {
-        if let (Ok(a), Ok(b)) = (evaluate(if_true, batch), evaluate(if_false, batch)) {
+        if let (Ok(a), Ok(b)) = (branch(if_true, batch), branch(if_false, batch)) {
             if a.data_type() == b.data_type() {
-                if let Some(chosen) = scalar::choose(condition, &a, &b) {
+                if let Some(chosen) = choose(condition, a, b, batch.rows) {
                     return Ok(chosen);
                 }
             }
@@ -1017,6 +1096,65 @@ fn ternary(
         .collect();
     arrow::compute::interleave(&[branches[0].as_ref(), branches[1].as_ref()], &rows)
         .map_err(arrow_failure)
+}
+
+/// The values of a branch of `?:` for every row of `batch`; a literal's value once.
+fn branch<'a>(expr: &'a Typed, batch: &Batch) -> Result<Branch<'a>, TableFailure> {
+    Ok(match &expr.node {
+        Node::Literal(literal) => Branch::Once(literal, constant(literal, 1)),
+        _ => Branch::Every(evaluate(expr, batch)?),
+    })
+}
+
+/// The values of a branch of `?:`.
+enum Branch<'a> {
+    /// One value for each row.
+    Every(ArrayRef),
+    /// A literal, and its value in an array of one row.
+    Once(&'a Literal, ArrayRef),
+}
+
+impl Branch<'_> {
+    fn data_type(&self) -> &DataType {
+        match self {
+            Branch::Every(values) | Branch::Once(_, values) => values.data_type(),
+        }
+    }
+
+    /// One value for each of `rows` rows.
+    fn every(self, rows: usize) -> ArrayRef {
+        match self {
+            Branch::Every(values) => values,
+            Branch::Once(literal, _) => constant(literal, rows),
+        }
+    }
+}
+
+/// For each row the value of `if_true` where `condition`, which has no nulls, is true and
+/// that of `if_false` elsewhere, the two of the same type. `None` when they cannot be
+/// chosen from here. A literal of a type other than a primitive is not repeated for every
+/// row first: a string branch is copied once, into the result.
+fn choose(
+    condition: &BooleanArray,
+    if_true: Branch,
+    if_false: Branch,
+    rows: usize,
+) -> Option<ArrayRef> {
+    use arrow::array::Scalar;
+    use arrow::compute::kernels::zip::zip;
+    if scalar::chooses(if_true.data_type()) {
+        let (a, b) = (if_true.every(rows), if_false.every(rows));
+        return scalar::choose(condition, &a, &b);
+    }
+    match (&if_true, &if_false) {
+        (Branch::Once(_, a), Branch::Once(_, b)) => {
+            zip(condition, &Scalar::new(a), &Scalar::new(b))
+        }
+        (Branch::Once(_, a), Branch::Every(b)) => zip(condition, &Scalar::new(a), b),
+        (Branch::Every(a), Branch::Once(_, b)) => zip(condition, a, &Scalar::new(b)),
+        (Branch::Every(a), Branch::Every(b)) => zip(condition, a, b),
+    }
+    .ok()
 }
 
 /// `left & right`, `left | right` or `left ^ right` for `Boolean` operands. Both operands
