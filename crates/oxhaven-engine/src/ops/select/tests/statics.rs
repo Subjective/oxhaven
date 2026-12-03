@@ -757,7 +757,12 @@ fn a_static_update_of_a_table_that_is_not_flat_reads_its_values_by_key() {
     assert_eq!(cells_of(x.chunk(&some)), some_expected);
     assert_eq!(
         cells_of(x.chunk_by_keys(&[2998, NULL_ROW_KEY, 0, 2998], false)),
-        [expected(at(2998)), "null".into(), expected(0), expected(at(2998))]
+        [
+            expected(at(2998)),
+            "null".into(),
+            expected(0),
+            expected(at(2998))
+        ]
     );
     // Keys the result does not have read as null, as from a column never written there.
     assert_eq!(
