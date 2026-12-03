@@ -1115,3 +1115,42 @@ fn sorted_first_and_last_of_a_blink_parent_keep_the_best_row_ever_seen() {
     cycle(&[]);
     assert_eq!(rows(&*by_key), ["b|1|9", "a|1|9"]);
 }
+
+/// Behavior: BlinkFirstChunkedOperator#addChunk and BlinkLastChunkedOperator#addChunk.
+/// Several first and several last columns of one aggregation of a blink parent share the
+/// row each group shows, and write their cells straight to the result: every column
+/// shows its own cell of that row, a first keeps the row it was first given, and a last
+/// takes the last row of each cycle in which the group has rows.
+#[test]
+fn first_and_last_columns_of_a_blink_parent_show_the_cells_of_one_row() {
+    let graph = SteppedUpdateGraph::new();
+    let (table, source) = blink_table(&graph);
+    let parent: Arc<dyn Table> = table;
+    let by_key = agg_by(
+        &parent,
+        &[
+            agg(AggSpec::First, &["F = I", "FK = K"]),
+            agg(AggSpec::Last, &["L = I", "LK = K", "L2 = I"]),
+        ],
+        &["K"],
+    );
+    let checker = ConsistencyChecker::attach(by_key.clone());
+    let cycle = |rows: &[(&'static str, i32)]| {
+        source.queued.lock().expect("the queue").push(rows.to_vec());
+        graph.run_cycle();
+        checker.assert_consistent();
+    };
+    cycle(&[("a", 1), ("b", 2), ("a", 3)]);
+    assert_eq!(rows(&*by_key), ["a|1|a|3|a|3", "b|2|b|2|b|2"]);
+    cycle(&[("b", 4), ("c", 5), ("b", 6)]);
+    assert_eq!(
+        rows(&*by_key),
+        ["a|1|a|3|a|3", "b|2|b|6|b|6", "c|5|c|5|c|5"]
+    );
+    cycle(&[]);
+    cycle(&[("a", 7)]);
+    assert_eq!(
+        rows(&*by_key),
+        ["a|1|a|7|a|7", "b|2|b|6|b|6", "c|5|c|5|c|5"]
+    );
+}

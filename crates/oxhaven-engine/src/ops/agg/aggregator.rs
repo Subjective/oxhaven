@@ -72,6 +72,8 @@ struct OpColumn {
     plan: Planned,
     result: ResultColumn,
     marks: Marks,
+    /// Whether the operator writes `result` itself ([`AggOperator::writes_results_to`]).
+    writes_own: bool,
 }
 
 struct Keys {
@@ -273,10 +275,15 @@ impl Aggregator {
         };
         let ops: Vec<OpColumn> = operators
             .into_iter()
-            .map(|plan| OpColumn {
-                result: source(plan.op.result_type()),
-                plan,
-                marks: Marks::default(),
+            .map(|mut plan| {
+                let result = source(plan.op.result_type());
+                let writes_own = plan.op.writes_results_to(&result);
+                OpColumn {
+                    result,
+                    plan,
+                    marks: Marks::default(),
+                    writes_own,
+                }
             })
             .collect();
         let group_rows = ops
@@ -397,7 +404,7 @@ impl Aggregator {
         self.recompute(flat.as_ref())?;
         drop(flat);
         let all: Vec<usize> = (0..self.slots).collect();
-        for column in &self.ops {
+        for column in self.ops.iter().filter(|column| !column.writes_own) {
             column.result.fill_from(0, &column.plan.op.results(&all))?;
         }
         self.forget_keys_of_absent_groups()?;
@@ -998,6 +1005,10 @@ impl Aggregator {
                     .collect(),
                 None => Vec::new(),
             };
+            if column.writes_own {
+                modified_by_op.push(modified);
+                continue;
+            }
             let written: Vec<usize> = slots.iter().chain(&modified).copied().collect();
             let row_keys: Vec<RowKey> = written.iter().map(|&slot| slot as RowKey).collect();
             column

@@ -31,7 +31,7 @@ const NULL_PLACE: Place = (0, 0);
 /// sources Java's aggregation operators keep their results in, with
 /// io.deephaven.engine.table.impl.sources.IntegerArraySource#startTrackingPrevValues for
 /// previous values
-pub(crate) struct SlotSource {
+pub struct SlotSource {
     column_type: ColumnType,
     clock: Option<Arc<dyn Clock>>,
     state: RwLock<State>,
@@ -291,7 +291,7 @@ impl ColumnSource for SlotSource {
 /// A result column of an aggregation: a [`SlotSource`], or for a column of tables a
 /// [`WritableSource`], which keeps alive the tables its cells name.
 #[derive(Clone)]
-pub(crate) enum ResultColumn {
+pub enum ResultColumn {
     Slots(Arc<SlotSource>),
     Tables(Arc<WritableSource>),
 }
