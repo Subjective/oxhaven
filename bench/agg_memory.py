@@ -15,7 +15,10 @@ what it held before, is the aggregation's state. Reported per case, in bytes per
   memory the aggregation's live objects take.
 
 Columns: `K` long key (`ii`), `Sym` string key (`"k" + ii`), `L` long, `D` double, `S`
-string of 1,000 distinct texts made anew for each row, as a Kafka consumer makes them.
+string of 1,000 distinct texts made anew for each row, as a Kafka consumer makes them. The
+`*_wide` cases group by `Root` (`"r" + ii / 4`) and `V` (`ii % 4`), and keep `L`, `D`, `S` and
+four more strings: a venue of 10, an account of 100,000, an order id unique to each row and
+batch, and a status of 2.
 
 No Java counterpart: benchmark tooling.
 """
@@ -33,7 +36,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from load import PSK, rss_kb, start_server  # noqa: E402
 
 CASES = {
-    "none": ("K", ["K", "Sym", "L", "D", "S"]),
+    "none": ("K", ["K", "Sym", "L", "D", "S", "Root", "V", "S2", "S3", "S4", "S5"]),
     "count_long_key": ("K", ["K"]),
     "count_string_key": ("Sym", ["Sym"]),
     "last_long": ("K", ["K", "L"]),
@@ -42,16 +45,25 @@ CASES = {
     "last_all": ("K", ["K", "L", "D", "S"]),
     "first_all": ("K", ["K", "L", "D", "S"]),
     "last_all_string_key": ("Sym", ["Sym", "L", "D", "S"]),
+    # Two key columns and seven values, five of them strings, as a topic of orders might
+    # give: `Root` and `V` together are unique.
+    "last_wide": (["Root", "V"], ["Root", "V", "L", "D", "S", "S2", "S3", "S4", "S5"]),
+    "first_wide": (["Root", "V"], ["Root", "V", "L", "D", "S", "S2", "S3", "S4", "S5"]),
 }
 
 SETUP = """
 from deephaven import empty_table, dtypes as _dht
 from deephaven.stream.table_publisher import table_publisher
 _blink, _pub = table_publisher("b", {{"K": _dht.long, "Sym": _dht.string, "L": _dht.long,
-                                     "D": _dht.double, "S": _dht.string}})
+                                     "D": _dht.double, "S": _dht.string, "Root": _dht.string,
+                                     "V": _dht.int32, "S2": _dht.string, "S3": _dht.string,
+                                     "S4": _dht.string, "S5": _dht.string}})
 res = _blink.view({columns!r}).{op}
 _b = 0
-_formulas = ["K = ii", "Sym = `k` + ii", "L = ii * 3 + _b", "D = ii * 1.5 + _b", "S = `s` + ((ii + _b) % 1000)"]
+_formulas = ["K = ii", "Sym = `k` + ii", "L = ii * 3 + _b", "D = ii * 1.5 + _b",
+             "S = `s` + ((ii + _b) % 1000)", "Root = `r` + (long) (ii / 4)", "V = (int) (ii % 4)",
+             "S2 = `venue` + ((ii + _b) % 10)", "S3 = `acct` + ((ii * 7 + _b) % 100000)",
+             "S4 = `ord-` + ii + `-` + _b", "S5 = (ii + _b) % 2 == 0 ? `NEW` : `FILLED`"]
 _warm = empty_table(10).update(_formulas)
 _used = 0
 _mem = empty_table(1).update("U = _used")

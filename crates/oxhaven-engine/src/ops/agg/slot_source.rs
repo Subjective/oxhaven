@@ -9,7 +9,7 @@ use oxhaven_contracts::rowset::{RowKey, RowSet};
 use oxhaven_contracts::schema::ColumnType;
 use oxhaven_contracts::table::{ColumnSource, TableFailure};
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// A value's place in storage: the batch it was written in and its index there.
 type Place = (u32, u32);
@@ -240,6 +240,45 @@ impl SlotSource {
     }
 }
 
+/// The result columns that record previous values, for [`release_previous_values`].
+static RECORDING: Mutex<Vec<Weak<SlotSource>>> = Mutex::new(Vec::new());
+
+/// Frees the previous values that result columns of aggregations recorded in a cycle that has
+/// ended, with the values only they still used. A column keeps them until its next write,
+/// which for a group that ticks rarely can be long after the cycle; a cycle that wrote every
+/// group would hold a second copy of the column until then. Safe at any time: a column that
+/// is recording for the cycle in progress keeps its record.
+///
+/// No Java counterpart: Java's array sources give their previous-value blocks back at the
+/// end of each cycle, through the `UpdateCommitter` that
+/// io.deephaven.engine.table.impl.sources.ArraySourceHelper keeps; the server calls this
+/// about once a second instead.
+pub fn release_previous_values() {
+    let sources: Vec<Arc<SlotSource>> = {
+        let mut recording = RECORDING.lock().unwrap_or_else(PoisonError::into_inner);
+        recording.retain(|source| source.strong_count() > 0);
+        recording.iter().filter_map(Weak::upgrade).collect()
+    };
+    for source in sources {
+        source.release_previous();
+    }
+}
+
+impl SlotSource {
+    /// Frees the record of previous values unless it is for the cycle in progress, and the
+    /// batches no place uses.
+    fn release_previous(&self) {
+        let step = self.updating_step();
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if state.prev_blocks == 0 || state.prev_step == step {
+            return;
+        }
+        state.prev = Vec::new();
+        state.prev_blocks = 0;
+        state.free_unused();
+    }
+}
+
 impl State {
     /// Stores `values` as a batch with no places yet, under the number of a freed batch if
     /// there is one.
@@ -373,7 +412,17 @@ impl ResultColumn {
             });
         }
         let clock = graph.map(|graph| Arc::new(graph.clone()) as Arc<dyn Clock>);
-        ResultColumn::Slots(Arc::new(SlotSource::new(column_type, clock)))
+        let recording = clock.is_some();
+        let source = Arc::new(SlotSource::new(column_type, clock));
+        if recording {
+            let mut recording = RECORDING.lock().unwrap_or_else(PoisonError::into_inner);
+            // Columns of dropped aggregations go when nothing releases for a while.
+            if recording.len().is_power_of_two() {
+                recording.retain(|source| source.strong_count() > 0);
+            }
+            recording.push(Arc::downgrade(&source));
+        }
+        ResultColumn::Slots(source)
     }
 
     pub fn column_type(&self) -> &ColumnType {

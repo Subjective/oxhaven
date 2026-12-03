@@ -253,3 +253,37 @@ fn values_no_key_shows_any_more_are_freed_once_no_previous_value_needs_them() {
         );
     }
 }
+
+/// Previous values recorded in a cycle are freed by a release once that cycle has ended,
+/// with the values only they used, and kept while it is in progress.
+#[test]
+fn a_release_frees_the_previous_values_of_a_cycle_that_has_ended() {
+    let clock = ManualClock::idle();
+    let source = SlotSource::new(ColumnType::Int, Some(clock.clone()));
+    let keys: Vec<RowKey> = (0..3000).collect();
+    let values =
+        |cycle: i32| -> Vec<Option<i32>> { (0..3000).map(|key| Some(key * 10 + cycle)).collect() };
+    source.fill_by_keys(&keys, &ints(&values(0))).unwrap();
+    clock.start_cycle();
+    source.fill_by_keys(&keys, &ints(&values(1))).unwrap();
+    source.release_previous();
+    assert_eq!(read(&source, &keys, true), values(0), "kept in the cycle");
+    assert_eq!(source.state.read().unwrap().stored, 6000);
+    clock.finish_cycle();
+    source.release_previous();
+    {
+        let state = source.state.read().unwrap();
+        assert_eq!((state.stored, state.prev_blocks), (3000, 0));
+    }
+    assert_eq!(read(&source, &keys, false), values(1));
+    assert_eq!(read(&source, &keys, true), values(1));
+    clock.start_cycle();
+    source
+        .fill_by_keys(&keys[..10], &ints(&values(2)[..10]))
+        .unwrap();
+    let mut before = values(1);
+    assert_eq!(read(&source, &keys, true), before);
+    before[..10].copy_from_slice(&values(2)[..10]);
+    assert_eq!(read(&source, &keys, false), before);
+    clock.finish_cycle();
+}
