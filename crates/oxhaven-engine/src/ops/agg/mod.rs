@@ -76,6 +76,7 @@ pub use formula::{FormulaAgg, FormulaConstant, FormulaSource};
 pub use group::Group;
 pub use min_max::MinMax;
 pub use operator::{AggOperator, Effect, GroupReader};
+pub use slot_source::release_previous_values;
 pub use sorted::{SortColumn, SortedFirstLast};
 pub use sum::{BooleanSum, Count, FloatAvg, FloatSum, LongAvg, LongSum};
 pub use values::{build, Run, Scalar, Shape, Values};

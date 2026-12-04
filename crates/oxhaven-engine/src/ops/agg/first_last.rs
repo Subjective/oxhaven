@@ -116,8 +116,8 @@ impl AggOperator for FirstLast {
 
     fn ensure_slots(&mut self, slots: usize) {
         if self.row_key.len() < slots {
-            self.row_key.resize(slots, NULL_ROW_KEY);
-            self.value.resize(slots, Scalar::Null);
+            crate::ops::resize_gently(&mut self.row_key, slots, NULL_ROW_KEY);
+            crate::ops::resize_gently(&mut self.value, slots, Scalar::Null);
         }
     }
 
@@ -355,7 +355,7 @@ impl AggOperator for FirstLastCell {
     fn ensure_slots(&mut self, slots: usize) {
         let mut shown = self.shown();
         if shown.row_key.len() < slots {
-            shown.row_key.resize(slots, NULL_ROW_KEY);
+            crate::ops::resize_gently(&mut shown.row_key, slots, NULL_ROW_KEY);
         }
     }
 

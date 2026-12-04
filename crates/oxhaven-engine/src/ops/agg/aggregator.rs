@@ -6,6 +6,7 @@ use super::operator::{
 };
 use super::slot_source::ResultColumn;
 use super::values::{failure, Run, Runs, Values};
+use crate::ops::resize_gently;
 use crate::update::modified_pre_shift;
 use arrow::array::{ArrayRef, UInt64Array};
 use oxhaven_contracts::graph::locked;
@@ -237,9 +238,8 @@ pub(super) struct Aggregator {
     preserve_empty: bool,
     blink: bool,
     /// The slots whose row count was touched this cycle, with the count they started with.
-    touched: Vec<usize>,
+    touched: Vec<(u32, u64)>,
     seen: Vec<bool>,
-    before: Vec<u64>,
 }
 
 impl Aggregator {
@@ -309,7 +309,6 @@ impl Aggregator {
             blink,
             touched: Vec::new(),
             seen: Vec::new(),
-            before: Vec::new(),
         };
         if aggregator.keys.is_none() {
             aggregator.ensure_slots(1);
@@ -404,8 +403,14 @@ impl Aggregator {
         self.recompute(flat.as_ref())?;
         drop(flat);
         let all: Vec<usize> = (0..self.slots).collect();
-        for column in self.ops.iter().filter(|column| !column.writes_own) {
-            column.result.fill_from(0, &column.plan.op.results(&all))?;
+        for column in &self.ops {
+            if column.writes_own {
+                // Written group by group as the rows came: kept as one array, as the
+                // framework writes the others.
+                column.result.make_dense();
+            } else {
+                column.result.fill_from(0, &column.plan.op.results(&all))?;
+            }
         }
         self.forget_keys_of_absent_groups()?;
         for column in &mut self.ops {
@@ -494,10 +499,9 @@ impl Aggregator {
         for column in &mut self.ops {
             column.plan.op.ensure_slots(slots);
         }
-        self.row_counts.resize(slots, 0);
-        self.seen.resize(slots, false);
-        self.before.resize(slots, 0);
-        self.chunk_index.resize(slots, NOT_IN_CHUNK);
+        resize_gently(&mut self.row_counts, slots, 0);
+        resize_gently(&mut self.seen, slots, false);
+        resize_gently(&mut self.chunk_index, slots, NOT_IN_CHUNK);
         if let Some(group_rows) = &mut self.group_rows {
             group_rows.resize(slots, RowSet::empty());
         }
@@ -631,8 +635,7 @@ impl Aggregator {
     fn touch(&mut self, slot: usize) {
         if !self.seen[slot] {
             self.seen[slot] = true;
-            self.before[slot] = self.row_counts[slot];
-            self.touched.push(slot);
+            self.touched.push((slot as u32, self.row_counts[slot]));
         }
     }
 
@@ -1033,8 +1036,9 @@ impl Aggregator {
     fn downstream(&mut self, slots_at_start: usize) -> Result<TableUpdate, TableFailure> {
         let mut added = Vec::new();
         let mut removed = Vec::new();
-        for &slot in &self.touched {
-            let had_rows = self.before[slot] > 0;
+        for &(slot, before) in &self.touched {
+            let slot = slot as usize;
+            let had_rows = before > 0;
             let has_rows = self.row_counts[slot] > 0;
             if slot >= slots_at_start || (!self.preserve_empty && !had_rows && has_rows) {
                 added.push(slot);
@@ -1076,9 +1080,20 @@ impl Aggregator {
         for column in &mut self.ops {
             column.marks.clear();
         }
-        for slot in self.touched.drain(..) {
-            self.seen[slot] = false;
+        for (slot, _) in self.touched.drain(..) {
+            self.seen[slot as usize] = false;
         }
+        release_large(&mut self.touched);
+    }
+}
+
+/// Frees the memory of a list emptied at the end of a cycle when it is large, so a cycle
+/// that touched every group does not hold a list of that size until the next.
+pub(super) fn release_large<T>(list: &mut Vec<T>) {
+    const KEPT: usize = 4096;
+    debug_assert!(list.is_empty());
+    if list.capacity() > KEPT {
+        *list = Vec::with_capacity(KEPT);
     }
 }
 
