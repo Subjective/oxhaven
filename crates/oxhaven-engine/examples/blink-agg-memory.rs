@@ -10,7 +10,9 @@
 //! cargo run --release -p oxhaven-engine --example blink-agg-memory -- 1000000 3 last_long,last_all
 //! ```
 //!
-//! The optional third argument runs only the cases it names, separated by commas.
+//! The optional third argument runs only the cases it names, separated by commas. Also
+//! printed: the time of the first cycle, which makes the groups, and the mean of the later
+//! ones, which update them.
 //! `bench/agg_memory.py` measures the same through the servers, against Deephaven.
 
 use arrow::array::{ArrayRef, Float64Array, Int32Array, Int64Array, StringArray};
@@ -27,6 +29,7 @@ use oxhaven_testkit::definition;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 struct Counting;
 
@@ -138,7 +141,10 @@ fn main() {
         ("first_wide", "Root,V", WIDE),
         ("none", "K", &[]),
     ];
-    println!("{:<22} {:>10} {:>10}", "case", "B/group", "peak B/g");
+    println!(
+        "{:<22} {:>10} {:>10} {:>12} {:>12}",
+        "case", "B/group", "peak B/g", "first ms", "later ms"
+    );
     for (name, key, values) in cases {
         if !only.is_empty() && !only.split(',').any(|o| o == name) {
             continue;
@@ -165,12 +171,15 @@ fn main() {
         };
         let made = LIVE.load(Ordering::Relaxed) - base;
         let mut peak = 0;
+        let mut cycle_ms = Vec::new();
         for b in 0..batches {
             let data = batch(groups, b);
             let before = LIVE.load(Ordering::Relaxed);
             PEAK.store(before, Ordering::Relaxed);
             publisher.add(data).expect("add");
+            let started = Instant::now();
             graph.run_cycle();
+            cycle_ms.push(started.elapsed().as_secs_f64() * 1e3);
             // What the batch itself holds while it is processed is not the aggregation's.
             peak = peak.max(PEAK.load(Ordering::Relaxed) - before);
         }
@@ -181,11 +190,14 @@ fn main() {
             assert_eq!(result.row_set().size(), groups as u64);
         }
         let held = LIVE.load(Ordering::Relaxed) - base - made;
+        let later = &cycle_ms[1..];
         println!(
-            "{:<22} {:>10.1} {:>10.1}",
+            "{:<22} {:>10.1} {:>10.1} {:>12.1} {:>12.1}",
             name,
             held as f64 / groups as f64,
-            peak as f64 / groups as f64
+            peak as f64 / groups as f64,
+            cycle_ms[0],
+            later.iter().sum::<f64>() / later.len().max(1) as f64
         );
         drop(result);
     }
