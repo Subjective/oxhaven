@@ -825,7 +825,8 @@ fn json_cells(
     pointer: &Pointer,
     documents: &[Node<'_>],
 ) -> Result<ArrayRef, KafkaError> {
-    let nodes = documents.iter().map(|document| pointer.at(document));
+    let mut hint = 0;
+    let nodes = (documents.iter()).map(|document| pointer.at_hinted(document, &mut hint));
     let rows = documents.len();
     macro_rules! cells {
         ($builder:expr, $convert:expr) => {{

@@ -165,10 +165,14 @@ impl Paths {
         }
     }
 
-    /// What is kept of the field `name` of an object.
-    fn field(&self, name: &str) -> Kept<'_> {
-        let found = self.next.iter().find(|(segment, _)| segment.name == name);
-        found.map_or(Kept::Nothing, |(_, paths)| paths.kept())
+    /// What is kept of the field `name` of an object, with the place of its segment
+    /// among `next`, which no other name has.
+    fn field(&self, name: &str) -> (Option<usize>, Kept<'_>) {
+        let found = (self.next.iter()).position(|(segment, _)| same(&segment.name, name));
+        match found {
+            Some(index) => (Some(index), self.next[index].1.kept()),
+            None => (None, Kept::Nothing),
+        }
     }
 
     /// What is kept of the item at `index` of an array.
@@ -191,12 +195,40 @@ enum Kept<'p> {
     Nothing,
 }
 
+/// Whether two names are equal; quicker than `==` for the short names of fields, which
+/// it compares with a load or two instead of a call to `memcmp`.
+#[inline]
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    // The first and the last few bytes, which overlap when the name is shorter than twice
+    // their number and together cover it.
+    fn ends<const N: usize>(bytes: &[u8]) -> ([u8; N], [u8; N]) {
+        let n = bytes.len();
+        let first = bytes[..N].try_into().expect("N bytes");
+        let last = bytes[n - N..].try_into().expect("N bytes");
+        (first, last)
+    }
+    match n {
+        0 => true,
+        1..=3 => a[0] == b[0] && a[n / 2] == b[n / 2] && a[n - 1] == b[n - 1],
+        4..=7 => ends::<4>(a) == ends::<4>(b),
+        8..=16 => ends::<8>(a) == ends::<8>(b),
+        _ => a == b,
+    }
+}
+
 impl Kept<'_> {
-    fn field(self, name: &str) -> Self {
+    /// What is kept of the field `name`, with the place among the paths' next segments
+    /// of the one it is, when it is one.
+    fn field(self, name: &str) -> (Option<usize>, Self) {
         match self {
-            Kept::All => Kept::All,
+            Kept::All => (None, Kept::All),
             Kept::Paths(paths) => paths.field(name),
-            Kept::Nothing => Kept::Nothing,
+            Kept::Nothing => (None, Kept::Nothing),
         }
     }
 
@@ -399,17 +431,30 @@ impl<'a> Parser<'a> {
     fn object(&mut self, kept: Kept<'_>) -> Result<Node<'a>, KafkaError> {
         self.enter()?;
         let mut fields: Vec<(Cow<'a, str>, Node<'a>)> = Vec::new();
+        // The segments of `kept`'s paths whose field is in `fields` already, by place;
+        // names are compared only for a field that is there twice.
+        let mut seen: u64 = 0;
         if self.peek() == Some(b'}') {
             self.at += 1;
             self.depth -= 1;
         } else {
             loop {
                 let name = self.field_name()?;
-                let field = kept.field(&name);
+                let (segment, field) = kept.field(&name);
                 let value = self.value(field)?;
-                if !matches!(field, Kept::Nothing) {
+                let first = match segment {
+                    Some(index) if index < 64 => {
+                        let first = seen & (1 << index) == 0;
+                        seen |= 1 << index;
+                        first
+                    }
+                    _ => false,
+                };
+                if first {
+                    fields.push((name, value));
+                } else if !matches!(field, Kept::Nothing) {
                     // Behavior: com.fasterxml.jackson.databind.node.ObjectNode#replace
-                    match fields.iter_mut().find(|(known, _)| *known == name) {
+                    match fields.iter_mut().find(|(known, _)| same(known, &name)) {
                         Some((_, old)) => *old = value,
                         None => fields.push((name, value)),
                     }
@@ -739,12 +784,29 @@ impl Pointer {
     /// `ObjectNode` (a field by name, also when the name is a number), `ArrayNode` (an
     /// element by index) and the value nodes (nothing)
     pub fn at<'n, 'a>(&self, root: &'n Node<'a>) -> &'n Node<'a> {
+        self.at_hinted(root, &mut 0)
+    }
+
+    /// [`Pointer::at`], looking first at place `hint` of the top-level object for the
+    /// first field, and leaving in `hint` the place where it was found: the fields of the
+    /// records of a topic mostly come in one order.
+    pub fn at_hinted<'n, 'a>(&self, root: &'n Node<'a>, hint: &mut usize) -> &'n Node<'a> {
         let mut node = root;
-        for segment in &self.segments {
+        for (depth, segment) in self.segments.iter().enumerate() {
             let next = match node {
+                Node::Object(fields) if depth == 0 => match fields.get(*hint) {
+                    Some((name, value)) if same(name, &segment.name) => Some(value),
+                    _ => {
+                        let found = (fields.iter()).position(|(name, _)| same(name, &segment.name));
+                        found.map(|found| {
+                            *hint = found;
+                            &fields[found].1
+                        })
+                    }
+                },
                 Node::Object(fields) => fields
                     .iter()
-                    .find(|(name, _)| *name == segment.name)
+                    .find(|(name, _)| same(name, &segment.name))
                     .map(|(_, value)| value),
                 Node::Array(items) => segment.index.and_then(|index| items.get(index)),
                 _ => None,
@@ -1356,6 +1418,27 @@ impl Node<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn names_are_the_same_exactly_when_equal() {
+        let mut names: Vec<String> = vec![String::new()];
+        for length in 1..=20 {
+            let name: String = ('a'..='z').take(length).collect();
+            for at in [0, length / 2, length - 1] {
+                let mut other = name.clone().into_bytes();
+                other[at] = b'Z';
+                names.push(String::from_utf8(other).unwrap());
+            }
+            names.push(name);
+        }
+        names.push("é".to_owned());
+        names.push("e\u{301}".to_owned());
+        for a in &names {
+            for b in &names {
+                assert_eq!(same(a, b), a == b, "{a:?} {b:?}");
+            }
+        }
+    }
+
     /// The field `name` of `record`, read whole and read with only what the pointer to the
     /// field leads to kept, which must find the same node.
     fn field(record: &str, name: &str) -> Node<'static> {
@@ -1405,6 +1488,12 @@ mod tests {
             let kept = parse_paths(record, &Paths::of(some)).unwrap();
             for pointer in some {
                 assert_eq!(pointer.at(&kept), pointer.at(&whole), "{}", pointer.text());
+                // Whatever place it looks at first.
+                for start in 0..8 {
+                    let mut hint = start;
+                    let found = pointer.at_hinted(&kept, &mut hint);
+                    assert_eq!(found, pointer.at(&whole), "{} from {start}", pointer.text());
+                }
             }
         }
         let field_d = Pointer::compile("/b/c/d");

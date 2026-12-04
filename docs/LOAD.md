@@ -442,3 +442,60 @@ groups over 1,000,000 rows (`aggregation-cases`) differ by under a millisecond e
 which follows where the code lands in memory: under `callgrind` they run fewer instructions
 than before. A static `last_by` writes its results as it goes and keeps them as one array
 afterwards, as before.
+
+## After 17: Kafka backfill of a large topic
+
+The owner's use is a topic of millions of records consumed from its start. `load.py`'s
+Kafka case has 2,000,000 records; this measures 20,000,000 with `bench/kafka_backfill.py`:
+the six-field JSON records of that case (106 bytes each, 2.1 GB) over 4 partitions, written
+with the broker image's own producer from a file of the records:
+
+```bash
+docker exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:19092 \
+  --create --topic loadbench_json --partitions 4
+docker exec -i kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server 127.0.0.1:19092 \
+  --topic loadbench_json --producer-property batch.size=262144 --producer-property linger.ms=20 \
+  < records.jsonl
+oracle/.venv/bin/python bench/kafka_backfill.py --rows 20000000 --type append
+```
+
+The broker (`apache/kafka:3.9.1`) runs on the same 4 cores, so every figure includes its
+work. Java is Deephaven 42.9 with an 8 GB heap (it needs more than 4 GB for this table).
+`bench/results/2026-12-03-kafka-17.txt` has every run; medians of three below (Java: the
+mean of two), seconds and the server's CPU seconds, and memory before / peak / after in MB.
+
+| case | Java | before 17 | after 17 |
+| --- | ---: | ---: | ---: |
+| JSON, append table | 36.1 s | 28.9 s, 38.1 CPU s | 12.0 s, 34.7 CPU s |
+| JSON, blink table | | 29.7 s | 11.0 s |
+| one string column (`simple_spec`), append table | | 24.0 s | 11.7 s |
+| memory, JSON append | 420 to 447 / 7,432 to 7,970 / same | 74 / 1,416 / 1,339 | 74 / 1,521 / 1,323 |
+
+One run of the blink case before 17 took 101 s; the other two 27.7 and 29.7 s. Java with
+`max.poll.records=20000`, `fetch.max.bytes` of 100 MB, `max.partition.fetch.bytes` of 10 MB
+and a 4 MB receive buffer took 32.6 and 37.3 s, against 33.1 and 39.1 s with its defaults:
+Deephaven's consumer settings do not move its time here.
+
+A profile before the change showed one thread doing all the work after librdkafka's
+fetching: half of it taking records from librdkafka one call each, with a lock, a clock
+reading, an event object and a copy of each key and value; the other half parsing JSON.
+Now:
+
+- One call takes up to `max.poll.records` fetched records from a queue that only the
+  partitions' records go to (`docs/KAFKA.md`, "The engine side"), and their keys and values
+  are copied into one buffer that the records share.
+- The polling thread gathers the polls that return records without waiting, up to 65,536
+  records, and a second thread decodes them in pieces of 8,192 on every core while the next
+  ones are polled, adding the rows in the order they were polled.
+- The JSON parser no longer compares every field's name with the names it has kept, and a
+  column finds its field where it found it in the record before.
+
+The server's CPU time fell by a tenth (more for plain strings, which need no parsing); the
+rest of the gain is the work spread over the cores. On this machine the cores are now all
+busy: librdkafka's thread for the broker (about 5 CPU s), the polling thread (about 5), the
+decoding (about 15) and the broker itself. On a machine with more cores, or with the broker
+elsewhere, decoding has more room; librdkafka fetches every partition of one broker on one
+thread, which bounds this consumer at about 4,000,000 records a second.
+
+A blink table now peaks at about 770 MB instead of about 340: at this rate a one-second cycle
+holds about two million rows.

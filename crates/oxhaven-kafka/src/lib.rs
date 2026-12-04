@@ -109,6 +109,12 @@ pub struct Record {
 /// after waiting a short while if there are none. An error ends the consumption.
 pub trait RecordSource: Send {
     fn poll(&mut self) -> Result<Vec<Record>, KafkaError>;
+
+    /// What `poll` returns, without waiting when no record has arrived. A source that
+    /// cannot tell returns none.
+    fn poll_queued(&mut self) -> Result<Vec<Record>, KafkaError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Where in a partition to start.
