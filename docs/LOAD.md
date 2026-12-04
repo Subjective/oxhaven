@@ -357,6 +357,92 @@ Known leftovers: an upload peaks at about twice the table during the final join;
 of a directory with `_metadata`; the parallel gather of a column still builds a list of row
 numbers; string results of formulas computed in pieces are joined with one copy.
 
+## Task 18: aggregations of blink tables
+
+`bench/agg_memory.py` measures what `count_by`, `last_by` and `first_by` of a blink table hold
+per group: it publishes 3 batches of 1,000,000 rows, every key once per batch, through
+`table_publisher` into an aggregation, and compares the server's memory after with before. For
+Java it also reports the growth of the used heap after `System.gc()`, which is what the live
+objects take; Java's resident memory includes the garbage the JVM has not given back.
+`crates/oxhaven-engine/examples/blink-agg-memory.rs` measures the same in the engine with an
+allocator that counts bytes, so Oxhaven's figures there are exact. Below, bytes per group, with
+what a blink table of these columns holds by itself (45 bytes in the engine, 36 in Java's heap)
+taken off. `K` is a long key, `Sym` a string key; the values are a long, a double and a string.
+
+| aggregation | Java heap | Oxhaven before | after 18.1 | after 18.2 | after 18.3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `count_by` by `K` | 76 | 166 | 166 | 130 | 105 |
+| `last_by` by `K`, the long | 85 | 199 | 166 | 130 | 105 |
+| `last_by` by `K`, the string | 103 | 224 | 166 | 130 | 105 |
+| `last_by` by `K`, all three | 141 | 462 | 320 | 213 | 171 |
+| `first_by` by `K`, all three | 113 | 307 | 165 | 165 | 123 |
+| `last_by` by `Sym`, all three | 170 | 482 | 339 | 233 | 191 |
+
+Through the servers (`bench/results/2026-12-03-agg-memory-*.json`), the growth of resident
+memory per group, without anything taken off:
+
+| aggregation | Java heap | Java resident | Oxhaven before | after 18.3 |
+| --- | ---: | ---: | ---: | ---: |
+| `count_by` by `K` | 112 | 485 | 239 | 172 |
+| `last_by` by `K`, all three | 177 | 553 | 554 | 252 |
+| `first_by` by `K`, all three | 148 | 499 | 378 | 192 |
+| `last_by` by `Sym`, all three | 206 | 598 | 568 | 279 |
+
+Before task 18, each first or last column kept every value again as a 32-byte value of any type
+with a row key, and a string as an allocation of its own (18.1); each result column kept its
+previous values in a hash map that stayed at the size of the largest cycle, and the values of
+two earlier cycles until a compaction (18.2); and the lists of slots a cycle touched stayed at
+that size between cycles (18.3). What is left per group is the key hash table (about 40 bytes),
+a place of 8 bytes and the value for each result column, the copy of the places a cycle's
+writes keep for previous values, the row each group shows (8 bytes for all first or all last
+columns), and the group's row count.
+
+### After 18.4 and 18.5: tens of millions of groups, keys of two columns, many strings
+
+The `*_wide` cases group by two columns (`Root`, a string, and `V`, an int) and keep seven
+values: a long, a double and five strings (a symbol of 1,000, a venue of 10, an account of
+100,000, an order id unique to every row and batch, and a status of 2). With them, two more
+causes showed. A result column kept the previous values of the last cycle, and the batch of
+values only they used, until its next write: a second copy of every result column between
+cycles. The server's memory release thread now frees them about once a second (18.4); Java
+gives them back at the end of each cycle. And at 10,000,000 groups, lists with an item per
+group that double their capacity left up to half unused, and the key hash table (16-byte
+buckets, at most half full) took over 50 bytes per group: lists now grow by a quarter, and
+buckets are 12 bytes and fill to three quarters once the table is too large for the cache, as
+Java's aggregation tables do (18.5). `key-table-cases` timings did not change beyond noise.
+
+Bytes per group, with what the blink table holds by itself taken off. Engine figures are exact
+(`blink-agg-memory`); the server's is the growth of its resident memory; Java's is its heap
+after `System.gc()` (`bench/results/2026-12-03-agg-memory-wide-1m.json`,
+`2026-12-03-agg-memory-10m.json`, `2026-12-03-agg-memory-18.5.json`).
+
+| aggregation | groups | Java heap | Oxhaven engine after 18.3 | after 18.5 | Oxhaven server after 18.5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `last_by` by `K`, all three | 1,000,000 | 141 | 171 | 118 | 146 |
+| `first_by` by `K`, all three | 1,000,000 | 113 | 123 | 118 | 137 |
+| `last_by` by `Root`, `V`, seven values | 1,000,000 | 297 | 373 | 242 | 269 |
+| `first_by` by `Root`, `V`, seven values | 1,000,000 | 269 | 246 | 242 | 278 |
+| `last_by` by `K`, all three | 10,000,000 | 118 | 163 | 110 | 115 |
+| `last_by` by `Root`, `V`, seven values | 10,000,000 | 332 | 310 | 237 | 249 |
+
+Oxhaven holds less than Java's live heap where values are strings, since a string here is its
+bytes and an offset, not an object of its own, and about as much where they are numbers: each
+result column still has a place of 8 bytes per group beside its value.
+
+### Speed after task 18
+
+Run against the commit before task 18 on the same 4-core machine, medians of 5 to 8 runs.
+Blink `last_by` and `first_by` cycles are faster: at 1,000,000 groups a later cycle of
+`last_by` by `K` takes about 240 ms instead of 420, and by `Root`, `V` about 630 instead of 840
+to 1,050; at 10,000,000 groups `last_by` by `K` takes 3.3 s a cycle instead of 5.2, and the old
+code ran out of the machine's 15 GB on the wide case. Joins, as-of joins and cross joins time
+the same or faster (`join-phases`, `asof-cases`, `crossjoin-cases`); key tables of a million
+keys are 15 to 30% faster to fill (`key-table-cases`). Static aggregations of 10 to 10,000
+groups over 1,000,000 rows (`aggregation-cases`) differ by under a millisecond either way,
+which follows where the code lands in memory: under `callgrind` they run fewer instructions
+than before. A static `last_by` writes its results as it goes and keeps them as one array
+afterwards, as before.
+
 ## After 17: Kafka backfill of a large topic
 
 The owner's use is a topic of millions of records consumed from its start. `load.py`'s

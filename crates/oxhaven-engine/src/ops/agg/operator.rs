@@ -364,6 +364,14 @@ pub trait AggOperator: Send {
     /// The results of `slots`, as an array of `result_type`.
     fn results(&self, slots: &[usize]) -> ArrayRef;
 
+    /// Offers the operator the column the framework would write its results to. An
+    /// operator that takes it (returns true) writes every changed result there itself, by
+    /// slot, before the cycle's results are written; the framework then neither writes
+    /// this operator's results nor asks for them, so they are held once.
+    fn writes_results_to(&mut self, _column: &ResultColumn) -> bool {
+        false
+    }
+
     /// The parent's change of the cycle that begins, before any row of it is given. For
     /// an operator that passes parts of it on.
     ///
@@ -397,7 +405,7 @@ pub(super) const RECOMPUTE: u8 = 2;
 pub struct Marks {
     state: Vec<u8>,
     /// The slots with a non-zero state.
-    touched: Vec<usize>,
+    touched: Vec<u32>,
     /// Whether [`MODIFIED`] is not noted: while the first result is made, every slot is
     /// written whatever its marks.
     recompute_only: bool,
@@ -413,11 +421,11 @@ impl Marks {
             return false;
         }
         if self.state.len() <= slot {
-            self.state.resize(slot + 1, 0);
+            crate::ops::resize_gently(&mut self.state, slot + 1, 0);
         }
         let before = self.state[slot];
         if before == 0 {
-            self.touched.push(slot);
+            self.touched.push(slot as u32);
         }
         self.state[slot] = before | bits;
         before | bits != before
@@ -428,7 +436,7 @@ impl Marks {
         let mut slots: Vec<usize> = self
             .touched
             .iter()
-            .copied()
+            .map(|&slot| slot as usize)
             .filter(|&slot| self.state[slot] & bit != 0)
             .collect();
         slots.sort_unstable();
@@ -437,13 +445,15 @@ impl Marks {
 
     /// Whether any slot is marked with `bit`.
     pub(super) fn any(&self, bit: u8) -> bool {
-        self.touched.iter().any(|&slot| self.state[slot] & bit != 0)
+        self.touched
+            .iter()
+            .any(|&slot| self.state[slot as usize] & bit != 0)
     }
 
     /// Makes [`Marks::note`] of slots below `slots` not grow the marks.
     pub(super) fn reserve(&mut self, slots: usize) {
         if self.state.len() < slots {
-            self.state.resize(slots, 0);
+            crate::ops::resize_gently(&mut self.state, slots, 0);
         }
     }
 
@@ -454,7 +464,8 @@ impl Marks {
 
     pub(super) fn clear(&mut self) {
         for slot in self.touched.drain(..) {
-            self.state[slot] = 0;
+            self.state[slot as usize] = 0;
         }
+        super::aggregator::release_large(&mut self.touched);
     }
 }

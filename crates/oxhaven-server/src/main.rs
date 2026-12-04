@@ -138,7 +138,8 @@ const MEMORY_RELEASE_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const GLIBC_TRIM_THRESHOLD: usize = 32 << 20;
 
-/// Starts a thread that, every [`MEMORY_RELEASE_INTERVAL`], returns freed memory to the
+/// Starts a thread that, every [`MEMORY_RELEASE_INTERVAL`], frees the previous values that
+/// aggregations recorded in cycles that have ended and returns freed memory to the
 /// system, so that the server's resident memory falls back after a large table is made or
 /// dropped instead of staying at its peak.
 ///
@@ -154,6 +155,7 @@ fn release_freed_memory() {
         .name("memory-release".to_string())
         .spawn(|| loop {
             std::thread::sleep(MEMORY_RELEASE_INTERVAL);
+            oxhaven_engine::ops::agg::release_previous_values();
             #[cfg(feature = "mimalloc")]
             // SAFETY: mi_collect takes no pointers; it may be called from any thread at any
             // time, and only returns memory that is free.

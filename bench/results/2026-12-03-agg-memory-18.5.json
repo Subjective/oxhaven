@@ -1,0 +1,79 @@
+[
+ {
+  "server": "oxhaven",
+  "case": "none",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 114.1
+ },
+ {
+  "server": "oxhaven",
+  "case": "count_long_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 214.4
+ },
+ {
+  "server": "oxhaven",
+  "case": "count_string_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 223.9
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_long",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 226.8
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_double",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 228.1
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_string",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 210.1
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_all",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 259.7
+ },
+ {
+  "server": "oxhaven",
+  "case": "first_all",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 250.9
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_all_string_key",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 285.9
+ },
+ {
+  "server": "oxhaven",
+  "case": "last_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 383.4
+ },
+ {
+  "server": "oxhaven",
+  "case": "first_wide",
+  "groups": 1000000,
+  "batches": 3,
+  "rss_per_group": 391.7
+ }
+]
