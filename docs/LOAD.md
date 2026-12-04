@@ -357,7 +357,7 @@ Known leftovers: an upload peaks at about twice the table during the final join;
 of a directory with `_metadata`; the parallel gather of a column still builds a list of row
 numbers; string results of formulas computed in pieces are joined with one copy.
 
-## Task 17: aggregations of blink tables
+## Task 18: aggregations of blink tables
 
 `bench/agg_memory.py` measures what `count_by`, `last_by` and `first_by` of a blink table hold
 per group: it publishes 3 batches of 1,000,000 rows, every key once per batch, through
@@ -369,7 +369,7 @@ allocator that counts bytes, so Oxhaven's figures there are exact. Below, bytes 
 what a blink table of these columns holds by itself (45 bytes in the engine, 36 in Java's heap)
 taken off. `K` is a long key, `Sym` a string key; the values are a long, a double and a string.
 
-| aggregation | Java heap | Oxhaven before | after 17.1 | after 17.2 | after 17.3 |
+| aggregation | Java heap | Oxhaven before | after 18.1 | after 18.2 | after 18.3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `count_by` by `K` | 76 | 166 | 166 | 130 | 105 |
 | `last_by` by `K`, the long | 85 | 199 | 166 | 130 | 105 |
@@ -381,42 +381,42 @@ taken off. `K` is a long key, `Sym` a string key; the values are a long, a doubl
 Through the servers (`bench/results/2026-12-03-agg-memory-*.json`), the growth of resident
 memory per group, without anything taken off:
 
-| aggregation | Java heap | Java resident | Oxhaven before | after 17.3 |
+| aggregation | Java heap | Java resident | Oxhaven before | after 18.3 |
 | --- | ---: | ---: | ---: | ---: |
 | `count_by` by `K` | 112 | 485 | 239 | 172 |
 | `last_by` by `K`, all three | 177 | 553 | 554 | 252 |
 | `first_by` by `K`, all three | 148 | 499 | 378 | 192 |
 | `last_by` by `Sym`, all three | 206 | 598 | 568 | 279 |
 
-Before task 17, each first or last column kept every value again as a 32-byte value of any type
-with a row key, and a string as an allocation of its own (17.1); each result column kept its
+Before task 18, each first or last column kept every value again as a 32-byte value of any type
+with a row key, and a string as an allocation of its own (18.1); each result column kept its
 previous values in a hash map that stayed at the size of the largest cycle, and the values of
-two earlier cycles until a compaction (17.2); and the lists of slots a cycle touched stayed at
-that size between cycles (17.3). What is left per group is the key hash table (about 40 bytes),
+two earlier cycles until a compaction (18.2); and the lists of slots a cycle touched stayed at
+that size between cycles (18.3). What is left per group is the key hash table (about 40 bytes),
 a place of 8 bytes and the value for each result column, the copy of the places a cycle's
 writes keep for previous values, the row each group shows (8 bytes for all first or all last
 columns), and the group's row count.
 
-### After 17.4 and 17.5: tens of millions of groups, keys of two columns, many strings
+### After 18.4 and 18.5: tens of millions of groups, keys of two columns, many strings
 
 The `*_wide` cases group by two columns (`Root`, a string, and `V`, an int) and keep seven
 values: a long, a double and five strings (a symbol of 1,000, a venue of 10, an account of
 100,000, an order id unique to every row and batch, and a status of 2). With them, two more
 causes showed. A result column kept the previous values of the last cycle, and the batch of
 values only they used, until its next write: a second copy of every result column between
-cycles. The server's memory release thread now frees them about once a second (17.4); Java
+cycles. The server's memory release thread now frees them about once a second (18.4); Java
 gives them back at the end of each cycle. And at 10,000,000 groups, lists with an item per
 group that double their capacity left up to half unused, and the key hash table (16-byte
 buckets, at most half full) took over 50 bytes per group: lists now grow by a quarter, and
 buckets are 12 bytes and fill to three quarters once the table is too large for the cache, as
-Java's aggregation tables do (17.5). `key-table-cases` timings did not change beyond noise.
+Java's aggregation tables do (18.5). `key-table-cases` timings did not change beyond noise.
 
 Bytes per group, with what the blink table holds by itself taken off. Engine figures are exact
 (`blink-agg-memory`); the server's is the growth of its resident memory; Java's is its heap
 after `System.gc()` (`bench/results/2026-12-03-agg-memory-wide-1m.json`,
-`2026-12-03-agg-memory-10m.json`, `2026-12-03-agg-memory-17.5.json`).
+`2026-12-03-agg-memory-10m.json`, `2026-12-03-agg-memory-18.5.json`).
 
-| aggregation | groups | Java heap | Oxhaven engine after 17.3 | after 17.5 | Oxhaven server after 17.5 |
+| aggregation | groups | Java heap | Oxhaven engine after 18.3 | after 18.5 | Oxhaven server after 18.5 |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `last_by` by `K`, all three | 1,000,000 | 141 | 171 | 118 | 146 |
 | `first_by` by `K`, all three | 1,000,000 | 113 | 123 | 118 | 137 |
