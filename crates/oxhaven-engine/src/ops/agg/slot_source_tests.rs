@@ -287,3 +287,34 @@ fn a_release_frees_the_previous_values_of_a_cycle_that_has_ended() {
     assert_eq!(read(&source, &keys, false), before);
     clock.finish_cycle();
 }
+
+#[test]
+fn a_column_made_dense_reads_the_same_and_holds_one_array() {
+    let clock = ManualClock::idle();
+    let source = SlotSource::new(ColumnType::Int, Some(clock.clone()));
+    source
+        .fill_by_keys(&[3, 0], &ints(&[Some(30), Some(10)]))
+        .unwrap();
+    source.fill_by_keys(&[1], &ints(&[Some(20)])).unwrap();
+    source.make_dense();
+    {
+        let state = source.state.read().unwrap();
+        assert!(state.places.is_empty());
+        assert_eq!((state.dense, state.stored, state.batches.len()), (4, 4, 2));
+    }
+    let keys = [0, 1, 2, 3, 4];
+    let all = vec![Some(10), Some(20), None, Some(30), None];
+    assert_eq!(read(&source, &keys, false), all);
+    // A write in a later cycle keeps what the dense column held as the previous value.
+    clock.start_cycle();
+    source.fill_by_keys(&[2], &ints(&[Some(25)])).unwrap();
+    assert_eq!(read(&source, &keys, true), all);
+    assert_eq!(
+        read(&source, &keys, false),
+        vec![Some(10), Some(20), Some(25), Some(30), None]
+    );
+    // While a record of previous values points into the batches, they are kept.
+    source.make_dense();
+    assert_eq!(read(&source, &keys, true), all);
+    clock.finish_cycle();
+}

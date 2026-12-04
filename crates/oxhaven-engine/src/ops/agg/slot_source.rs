@@ -206,6 +206,32 @@ impl SlotSource {
         Ok(())
     }
 
+    /// Rewrites the values as one array in key order, without a place per key, as a column
+    /// written once from key 0 on is kept: for a result first made by writes of scattered
+    /// groups, which a static parent's result keeps for good. Skipped while previous values
+    /// are recorded, because those still point into the old arrays.
+    pub fn make_dense(&self) {
+        let mut state = self.state.write().unwrap_or_else(PoisonError::into_inner);
+        if state.places.is_empty() || state.prev_blocks > 0 {
+            return;
+        }
+        let Ok(values) = gather(&state.batches, &state.places) else {
+            return;
+        };
+        let len = values.len();
+        let Ok(count) = u32::try_from(len) else {
+            return;
+        };
+        state.batches.truncate(1);
+        state.live.truncate(1);
+        state.free.clear();
+        state.batches.push(values);
+        state.live.push(count);
+        state.stored = len as u64;
+        state.places = Vec::new();
+        state.dense = len;
+    }
+
     fn gather(
         &self,
         keys: impl Iterator<Item = RowKey>,
@@ -449,6 +475,13 @@ impl ResultColumn {
                     .collect();
                 source.fill_by_keys(&keys, values)
             }
+        }
+    }
+
+    /// [`SlotSource::make_dense`]; a column of tables is left as it is.
+    pub fn make_dense(&self) {
+        if let ResultColumn::Slots(source) = self {
+            source.make_dense();
         }
     }
 

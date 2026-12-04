@@ -403,8 +403,14 @@ impl Aggregator {
         self.recompute(flat.as_ref())?;
         drop(flat);
         let all: Vec<usize> = (0..self.slots).collect();
-        for column in self.ops.iter().filter(|column| !column.writes_own) {
-            column.result.fill_from(0, &column.plan.op.results(&all))?;
+        for column in &self.ops {
+            if column.writes_own {
+                // Written group by group as the rows came: kept as one array, as the
+                // framework writes the others.
+                column.result.make_dense();
+            } else {
+                column.result.fill_from(0, &column.plan.op.results(&all))?;
+            }
         }
         self.forget_keys_of_absent_groups()?;
         for column in &mut self.ops {
