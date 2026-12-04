@@ -898,16 +898,17 @@ fn make_operator(
             };
             if input_type.list_element().is_some()
                 || matches!(input_type, ColumnType::Table(_))
-                || mode == FirstLastMode::ByRowKey
+                || mode != FirstLastMode::Tracked
             {
                 // The cells are read by row key, so the framework need not decode the
-                // column: Java's operator for these keeps a row key per group and shows the
-                // column through it. A cell of a column of tables is copied as its handle,
-                // and the result's source keeps the table it names.
+                // column, and are written straight to the result column: Java's operator
+                // for these keeps a row key per group and shows the column through it, or
+                // for a blink parent copies the cell. A cell of a column of tables is
+                // copied as its handle, and the result's source keeps the table it names.
                 let first = *spec == AggSpec::First;
                 let mut op =
                     FirstLastCell::new(parent.column(input), input_type.clone(), first, mode);
-                if mode == FirstLastMode::ByRowKey {
+                if mode != FirstLastMode::Tracked {
                     // The first of these cells leads; it is before the others among
                     // the operators, which are in the order they are made here.
                     let shared = &mut shown[usize::from(first)];

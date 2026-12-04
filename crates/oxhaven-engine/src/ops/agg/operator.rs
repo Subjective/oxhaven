@@ -364,6 +364,14 @@ pub trait AggOperator: Send {
     /// The results of `slots`, as an array of `result_type`.
     fn results(&self, slots: &[usize]) -> ArrayRef;
 
+    /// Offers the operator the column the framework would write its results to. An
+    /// operator that takes it (returns true) writes every changed result there itself, by
+    /// slot, before the cycle's results are written; the framework then neither writes
+    /// this operator's results nor asks for them, so they are held once.
+    fn writes_results_to(&mut self, _column: &ResultColumn) -> bool {
+        false
+    }
+
     /// The parent's change of the cycle that begins, before any row of it is given. For
     /// an operator that passes parts of it on.
     ///

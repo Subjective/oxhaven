@@ -1,7 +1,7 @@
 //! First and last.
 
 use super::operator::{AggOperator, Effect, GroupReader, Marks, Rows};
-use super::slot_source::SlotSource;
+use super::slot_source::ResultColumn;
 use super::values::{build, failure, Run, Runs, Scalar, Values};
 use arrow::array::{Array, ArrayRef};
 use oxhaven_contracts::rowset::{RowKey, RowSet, NULL_ROW_KEY};
@@ -230,8 +230,10 @@ pub struct FirstLastCell {
     /// Whether this cell is the one that decides the shown rows; the others repeat what
     /// it found.
     leads: bool,
-    /// The cell of each group, by slot; a group that has had no rows shows a null.
-    cells: SlotSource,
+    /// The cell of each group, by slot; a group that has had no rows shows a null. Once
+    /// the framework hands over the result column ([`AggOperator::writes_results_to`]),
+    /// that column, so that the cells are held once.
+    cells: ResultColumn,
 }
 
 impl FirstLastCell {
@@ -243,7 +245,7 @@ impl FirstLastCell {
     ) -> FirstLastCell {
         FirstLastCell {
             input,
-            cells: SlotSource::new(column_type.clone(), None),
+            cells: ResultColumn::new(column_type.clone(), None),
             column_type,
             first,
             mode,
@@ -254,7 +256,8 @@ impl FirstLastCell {
 
     /// The cell as one of several cells of one aggregation that all show the first rows
     /// of the groups, or all the last, when rows are only added
-    /// ([`FirstLastMode::ByRowKey`]): they are given the same rows, so the row each group
+    /// ([`FirstLastMode::ByRowKey`]) or the parent is a blink table
+    /// ([`FirstLastMode::Arrival`]): they are given the same rows, so the row each group
     /// shows is kept once, in `shown`, by the one cell that `leads`, and the others
     /// repeat what it found. The cell that leads must come before the others among the
     /// operators of the aggregation, which give every chunk to each operator in order.
@@ -262,7 +265,7 @@ impl FirstLastCell {
     /// Behavior: io.deephaven.engine.table.impl.by.AggregationProcessor#addFirstOrLastOperators,
     /// which makes one operator and one row redirection for all the columns
     pub fn sharing(mut self, shown: Arc<Mutex<ShownRows>>, leads: bool) -> FirstLastCell {
-        assert_eq!(self.mode, FirstLastMode::ByRowKey);
+        assert_ne!(self.mode, FirstLastMode::Tracked);
         self.shown = shown;
         self.leads = leads;
         self
@@ -501,7 +504,7 @@ impl AggOperator for FirstLastCell {
         let changed = if tracked {
             // A group that has had no rows reads as null here, so it changed when its
             // cell is not a null.
-            let old = self.cells.chunk_by_keys(&slot_keys, false)?;
+            let old = self.cells.as_source().chunk_by_keys(&slot_keys, false)?;
             (0..slots.len())
                 .map(|position| {
                     old.slice(position, 1).as_ref() != cells.slice(position, 1).as_ref()
@@ -518,8 +521,17 @@ impl AggOperator for FirstLastCell {
     fn results(&self, slots: &[usize]) -> ArrayRef {
         let slot_keys: Vec<RowKey> = slots.iter().map(|&slot| slot as RowKey).collect();
         self.cells
+            .as_source()
             .chunk_by_keys(&slot_keys, false)
             .expect("cells of the column's type")
+    }
+
+    /// The cells are written to the result column as [`AggOperator::recompute`] reads
+    /// them, which is every change of a result: recompute is asked for each group whose
+    /// row changes.
+    fn writes_results_to(&mut self, column: &ResultColumn) -> bool {
+        self.cells = column.clone();
+        true
     }
 }
 
