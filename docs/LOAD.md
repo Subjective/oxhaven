@@ -428,3 +428,17 @@ after `System.gc()` (`bench/results/2026-12-03-agg-memory-wide-1m.json`,
 Oxhaven holds less than Java's live heap where values are strings, since a string here is its
 bytes and an offset, not an object of its own, and about as much where they are numbers: each
 result column still has a place of 8 bytes per group beside its value.
+
+### Speed after task 18
+
+Run against the commit before task 18 on the same 4-core machine, medians of 5 to 8 runs.
+Blink `last_by` and `first_by` cycles are faster: at 1,000,000 groups a later cycle of
+`last_by` by `K` takes about 240 ms instead of 420, and by `Root`, `V` about 630 instead of 840
+to 1,050; at 10,000,000 groups `last_by` by `K` takes 3.3 s a cycle instead of 5.2, and the old
+code ran out of the machine's 15 GB on the wide case. Joins, as-of joins and cross joins time
+the same or faster (`join-phases`, `asof-cases`, `crossjoin-cases`); key tables of a million
+keys are 15 to 30% faster to fill (`key-table-cases`). Static aggregations of 10 to 10,000
+groups over 1,000,000 rows (`aggregation-cases`) differ by under a millisecond either way,
+which follows where the code lands in memory: under `callgrind` they run fewer instructions
+than before. A static `last_by` writes its results as it goes and keeps them as one array
+afterwards, as before.
