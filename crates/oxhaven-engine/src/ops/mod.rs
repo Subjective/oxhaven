@@ -34,16 +34,25 @@ pub(crate) mod zoned;
 /// Makes room in `list` for `additional` more items, growing its capacity by a quarter at a
 /// time instead of doubling it. For lists with an item per group or key, which can hold tens
 /// of millions: doubling leaves up to half of such a list unused for good.
+#[inline]
 pub(crate) fn reserve_gently<T>(list: &mut Vec<T>, additional: usize) {
     let needed = list.len() + additional;
     if needed > list.capacity() {
-        let target = needed.max(list.capacity() + list.capacity() / 4);
-        list.reserve_exact(target - list.len());
+        grow_gently(list, needed);
     }
+}
+
+/// Kept out of line, so that the callers in loops stay small.
+#[cold]
+#[inline(never)]
+fn grow_gently<T>(list: &mut Vec<T>, needed: usize) {
+    let target = needed.max(list.capacity() + list.capacity() / 4);
+    list.reserve_exact(target - list.len());
 }
 
 /// Resizes `list` to `len` items, filling with `value`, with the growth of
 /// [`reserve_gently`].
+#[inline]
 pub(crate) fn resize_gently<T: Clone>(list: &mut Vec<T>, len: usize, value: T) {
     reserve_gently(list, len.saturating_sub(list.len()));
     list.resize(len, value);
